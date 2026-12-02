@@ -142,7 +142,10 @@ def discover(
 ) -> Discovery:
     """Fetch and check the provider metadata of ``issuer`` and the JWKS it points at.
 
-    ``issuer`` is the exact issuer identifier, for example ``"https://api.rakomi.com"``. Both
+    ``issuer`` is the exact issuer identifier, for example ``"https://api.rakomi.com/t/tn_…"``: for
+    Rakomi, the issuer of the environment whose tokens you accept, as its tokens carry it in ``iss``.
+    There is no default; ``"https://api.rakomi.com"`` on its own is the issuer of the Rakomi
+    platform, not of your tenant, and its keys never verify your tokens. Both
     documents are fetched over HTTPS only; redirects are refused. The metadata must name exactly
     ``issuer`` as its issuer and carry the fields in :data:`REQUIRED_METADATA`.
 

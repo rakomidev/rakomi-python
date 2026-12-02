@@ -14,10 +14,14 @@ All four are at version 0.1.0 and need Python 3.10 or later.
 ```python
 from rakomi import discover
 
-result = discover("https://api.rakomi.com")
+result = discover("https://api.rakomi.com/t/tn_…")
 print(result.metadata["token_endpoint"])
 print([key["kid"] for key in result.jwks["keys"]])
 ```
+
+The issuer is the one of the environment whose tokens you accept, exactly as its tokens carry it
+in `iss`. There is no default: `https://api.rakomi.com` on its own is the issuer of the Rakomi
+platform, not of your tenant, and its keys never verify your tokens.
 
 ## Development
 

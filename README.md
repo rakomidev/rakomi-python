@@ -4,7 +4,7 @@ Python packages for [Rakomi](https://rakomi.com).
 
 | Package | What it provides today |
 |---|---|
-| [`rakomi`](packages/rakomi) | `discover(issuer)`: OpenID Connect discovery of an issuer and its JWKS, standard library only |
+| [`rakomi`](packages/rakomi) | `discover(issuer)`: RFC 8414 and OpenID Connect discovery of an issuer and its JWKS, standard library only |
 | [`rakomi-sdk`](packages/rakomi-sdk) | The same client under the `rakomi_sdk` import name |
 | [`rakomi-cli`](packages/rakomi-cli) | The `rakomi-discover <issuer>` command |
 | [`rakomi-mcp`](packages/rakomi-mcp) | Early package for MCP integrations; it currently provides discovery only |

@@ -5,4 +5,4 @@ from rakomi.discovery import Discovery, DiscoveryError, discover, discovery_urls
 
 __all__ = ["Discovery", "DiscoveryError", "discover", "discovery_urls", "__version__"]
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"

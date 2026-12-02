@@ -9,6 +9,8 @@ import urllib.error
 from typing import Any
 
 ISSUER = "https://issuer.example"
+AS_URL = f"{ISSUER}/.well-known/oauth-authorization-server"
+OIDC_URL = f"{ISSUER}/.well-known/openid-configuration"
 
 METADATA: dict[str, Any] = {
     "issuer": ISSUER,
@@ -34,7 +36,10 @@ class FakeResponse(io.BytesIO):
 
 
 class FakeOpener:
-    """Maps a URL to ``(status, body)`` or to an exception to raise; records every request."""
+    """Maps a URL to ``(status, body)`` or to an exception to raise; records every request.
+
+    A URL without a route answers HTTP 404.
+    """
 
     def __init__(self, routes: dict[str, Any]) -> None:
         self.routes = routes
@@ -44,7 +49,7 @@ class FakeOpener:
         self.requests.append((request, timeout))
         route = self.routes.get(request.full_url)
         if route is None:
-            raise urllib.error.URLError("no route in fake")
+            raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)  # type: ignore[arg-type]
         if isinstance(route, BaseException):
             raise route
         status, body, *rest = route

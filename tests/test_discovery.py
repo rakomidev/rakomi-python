@@ -6,9 +6,9 @@ import urllib.request
 
 import pytest
 
-from fake import ISSUER, JWKS, METADATA, FakeOpener, good_routes
+from fake import AS_URL, ISSUER, JWKS, METADATA, OIDC_URL, FakeOpener, good_routes
 from rakomi import Discovery, DiscoveryError, discover
-from rakomi.discovery import MAX_DOCUMENT_BYTES, _RefuseRedirects, _default_opener
+from rakomi.discovery import MAX_DOCUMENT_BYTES, _RefuseRedirects, _default_opener, discovery_urls
 
 
 def test_discover_returns_metadata_and_jwks() -> None:
@@ -19,7 +19,7 @@ def test_discover_returns_metadata_and_jwks() -> None:
     assert result.jwks_uri == METADATA["jwks_uri"]
     assert result.jwks == JWKS
     urls = [request.full_url for request, _ in opener.requests]
-    assert urls == [f"{ISSUER}/.well-known/openid-configuration", METADATA["jwks_uri"]]
+    assert urls == [AS_URL, OIDC_URL, METADATA["jwks_uri"]]
     assert all(timeout == 3.0 for _, timeout in opener.requests)
 
 
@@ -46,7 +46,7 @@ def test_refuses_issuer_mismatch() -> None:
     opener = FakeOpener(good_routes(dict(METADATA, issuer="https://other.example")))
     with pytest.raises(DiscoveryError, match="expected"):
         discover(ISSUER, opener=opener)
-    assert len(opener.requests) == 1
+    assert len(opener.requests) == 2
 
 
 def test_trailing_slash_issuer_must_match_exactly() -> None:
@@ -70,7 +70,7 @@ def test_refuses_plain_http_endpoint(field: str) -> None:
     opener = FakeOpener(good_routes(metadata))
     with pytest.raises(DiscoveryError, match="https"):
         discover(ISSUER, opener=opener)
-    assert len(opener.requests) == 1
+    assert len(opener.requests) == 2
 
 
 @pytest.mark.parametrize("value", [[], "code", [1], None])
@@ -139,3 +139,69 @@ def test_default_opener_refuses_redirects() -> None:
     request = urllib.request.Request(f"{ISSUER}/.well-known/openid-configuration")
     with pytest.raises(DiscoveryError, match="redirect"):
         _RefuseRedirects().redirect_request(request, None, 302, "Found", {}, "http://evil.example/")
+
+
+def test_discovery_urls() -> None:
+    assert discovery_urls("https://issuer.example/t/tn_x") == [
+        "https://issuer.example/.well-known/oauth-authorization-server/t/tn_x",
+        "https://issuer.example/t/tn_x/.well-known/openid-configuration",
+    ]
+    assert discovery_urls("https://issuer.example/t/tn_x/") == discovery_urls("https://issuer.example/t/tn_x")
+    assert discovery_urls("https://issuer.example:8443") == [
+        "https://issuer.example:8443/.well-known/oauth-authorization-server",
+        "https://issuer.example:8443/.well-known/openid-configuration",
+    ]
+
+
+AS_METADATA = {k: v for k, v in METADATA.items() if k not in ("subject_types_supported",
+                                                              "id_token_signing_alg_values_supported")}
+
+
+def test_authorization_server_metadata_is_used_first() -> None:
+    issuer = f"{ISSUER}/t/tn_x"
+    opener = FakeOpener({
+        f"{AS_URL}/t/tn_x": (200, dict(AS_METADATA, issuer=issuer)),
+        METADATA["jwks_uri"]: (200, JWKS),
+    })
+    result = discover(issuer, opener=opener)
+    assert result.issuer == issuer
+    assert [request.full_url for request, _ in opener.requests] == [f"{AS_URL}/t/tn_x", METADATA["jwks_uri"]]
+
+
+def test_authorization_server_metadata_needs_its_own_required_fields() -> None:
+    metadata = {k: v for k, v in AS_METADATA.items() if k != "response_types_supported"}
+    with pytest.raises(DiscoveryError, match="missing: response_types_supported"):
+        discover(ISSUER, opener=FakeOpener({AS_URL: (200, metadata)}))
+
+
+@pytest.mark.parametrize("failure", [
+    (500, b"{}"),
+    (200, b"<html>"),
+    urllib.error.URLError("down"),
+])
+def test_falls_back_to_openid_configuration_after_a_failure(failure: object) -> None:
+    routes = good_routes()
+    routes[AS_URL] = failure
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert [request.full_url for request, _ in opener.requests][:2] == [AS_URL, OIDC_URL]
+
+
+@pytest.mark.parametrize("other", ["https://other.example", f"{ISSUER}/"])
+def test_authorization_server_metadata_of_another_issuer_stops_discovery(other: str) -> None:
+    routes = good_routes()
+    routes[AS_URL] = (200, dict(AS_METADATA, issuer=other))
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="expected"):
+        discover(ISSUER, opener=opener)
+    assert [request.full_url for request, _ in opener.requests] == [AS_URL]
+
+
+def test_no_discovery_document() -> None:
+    with pytest.raises(DiscoveryError, match="no discovery document found"):
+        discover(ISSUER, opener=FakeOpener({}))
+
+
+def test_reports_the_last_failure_other_than_not_found() -> None:
+    with pytest.raises(DiscoveryError, match="HTTP 503"):
+        discover(ISSUER, opener=FakeOpener({AS_URL: (503, b"{}")}))

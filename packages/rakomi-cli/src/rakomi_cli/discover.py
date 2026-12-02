@@ -22,7 +22,13 @@ def _parser() -> argparse.ArgumentParser:
             "and print the metadata as JSON."
         ),
     )
-    parser.add_argument("issuer", help="exact issuer identifier, e.g. https://api.rakomi.com")
+    parser.add_argument(
+        "issuer",
+        help=(
+            "exact issuer identifier of your environment, as its tokens carry it in iss, "
+            "e.g. https://api.rakomi.com/t/<tenant-public-id>; there is no default"
+        ),
+    )
     parser.add_argument(
         "--timeout",
         type=float,

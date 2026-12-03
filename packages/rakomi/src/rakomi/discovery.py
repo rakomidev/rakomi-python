@@ -446,6 +446,12 @@ def _read_bounded(response: Any, shown: str, deadline: float, timeout: float) ->
         chunks.append(chunk)
 
 
+def _http_status(value: object) -> Optional[int]:
+    """``value`` when it is an HTTP status code (an int from 100 to 999), ``None`` otherwise. Only such a code
+    is shown: an int of more than 4300 digits cannot even be turned into text (ValueError)."""
+    return value if type(value) is int and 100 <= value <= 999 else None
+
+
 def _fetch_body(
     url: str, shown: str, opener: Opener, deadline: float, timeout: float, connections: _Connections
 ) -> bytes:
@@ -455,9 +461,9 @@ def _fetch_body(
     failure: Optional[DiscoveryError] = None
     try:
         with opener.open(request, timeout=left) as response:
-            status = getattr(response, "status", None)
-            if type(status) is not int:
-                raise _FetchRefused(f"{shown} answered an HTTP status that is not a number")
+            status = _http_status(getattr(response, "status", None))
+            if status is None:
+                raise _FetchRefused(f"{shown} answered an HTTP status that is not a number from 100 to 999")
             if status == 404:
                 raise _NotFound(f"{shown} answered HTTP 404")
             if status != 200:
@@ -466,7 +472,7 @@ def _fetch_body(
                 raise _FetchRefused(f"{shown} was answered from another URL; redirects are refused")
             return _read_bounded(response, shown, deadline, timeout)
     except _Redirected as exc:
-        redirect = exc.code if type(exc.code) is int else "redirect"
+        redirect = _http_status(exc.code) or "redirect"
         failure = _FetchRefused(f"refused a redirect from {shown} (HTTP {redirect})")
     except (_FetchRefused, _NotFound, _TimedOut):
         # Raised above, by this module: their text names the request only through ``shown``.
@@ -480,14 +486,14 @@ def _fetch_body(
         # deadline has (all but) passed: it stops discovery like the deadline itself, never a fall-through.
         # Neither is raised here: an exception raised inside this block would keep ``exc`` as its
         # __context__ (``from None`` only hides it from the traceback text).
-        code = getattr(exc, "code", None) if isinstance(exc, urllib.error.HTTPError) else None
+        code = _http_status(getattr(exc, "code", None)) if isinstance(exc, urllib.error.HTTPError) else None
         if (
             isinstance(exc, TimeoutError)
             or isinstance(getattr(exc, "reason", None), TimeoutError)
             or deadline - _monotonic() <= 0
         ):
             failure = _TimedOut(f"discovery timed out after {timeout:g} s")
-        elif type(code) is int:
+        elif code is not None:
             failure = (_NotFound if code == 404 else _FetchRefused)(f"{shown} answered HTTP {code}")
         else:
             failure = _FetchRefused(f"could not fetch {shown}: {type(exc).__name__}")

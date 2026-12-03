@@ -1097,7 +1097,7 @@ def test_a_response_status_of_the_opener_that_is_not_a_number_is_not_shown(where
     with pytest.raises(DiscoveryError) as info:
         discover(ISSUER, opener=opener)
     assert "secret" not in str(info.value)
-    assert "answered an HTTP status that is not a number" in str(info.value)
+    assert "answered an HTTP status that is not a number from 100 to 999" in str(info.value)
     _assert_no_url_anywhere(info.value, "secret")
 
 
@@ -1279,3 +1279,47 @@ def test_an_interrupt_while_the_slot_owner_is_made_takes_no_slot(monkeypatch: py
     with pytest.raises(KeyboardInterrupt):
         _within_deadline(lambda: None, _Connections(), discovery_module._monotonic() + 5.0, 5.0)
     assert slots._value == 2  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("code", [99, 1000, 10**5000], ids=["99", "1000", "5001-digits"])
+@pytest.mark.parametrize("where", ["discovery", "jwks_uri"])
+def test_an_http_error_code_outside_100_to_999_is_not_shown(where: str, code: int) -> None:
+    routes = good_routes()
+    targets = [AS_URL, OIDC_URL] if where == "discovery" else [METADATA["jwks_uri"]]
+    for target in targets:
+        routes[target] = urllib.error.HTTPError(target, code, SECRET_URL_TEXT, {}, None)  # type: ignore[arg-type]
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    assert type(info.value) is not ValueError
+    assert str(info.value).endswith(": HTTPError")
+    _assert_no_url_anywhere(info.value, "secret", "jwks.json")
+
+
+@pytest.mark.parametrize("code", [99, 1000, 10**5000], ids=["99", "1000", "5001-digits"])
+@pytest.mark.parametrize("where", ["discovery", "jwks_uri"])
+def test_a_response_status_outside_100_to_999_is_refused_without_showing_it(where: str, code: int) -> None:
+    routes = good_routes()
+    targets = [AS_URL, OIDC_URL] if where == "discovery" else [METADATA["jwks_uri"]]
+    for target in targets:
+        routes[target] = (code, b"{}")
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    assert "answered an HTTP status that is not a number from 100 to 999" in str(info.value)
+    _assert_no_url_anywhere(info.value, "secret")
+
+
+def test_a_redirect_code_outside_100_to_999_is_not_shown() -> None:
+    from rakomi.discovery import _Connections, _fetch_body, _Redirected
+
+    class Redirecting(FakeOpener):
+        def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
+            exc = _Redirected(301)
+            exc.code = 10**5000
+            raise exc
+
+    with pytest.raises(DiscoveryError) as info:
+        _fetch_body(AS_URL, "AS", Redirecting({}), discovery_module._monotonic() + 5.0, 5.0, _Connections())
+    assert str(info.value) == "refused a redirect from AS (HTTP redirect)"
+    assert info.value.__context__ is None

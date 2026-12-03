@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import json
 import urllib.error
+from typing import Any
 import urllib.request
 
 import pytest
@@ -1032,6 +1033,7 @@ def test_an_opener_exception_after_the_deadline_is_the_timeout_error(clock: Fake
         discover(ISSUER, opener=opener, timeout=5.0)
     assert requested(opener) == [AS_URL]
     assert ISSUER not in str(info.value)
+    assert info.value.__cause__ is None and info.value.__context__ is None
 
 
 def _chain(exc: BaseException) -> list[BaseException]:
@@ -1109,3 +1111,37 @@ def test_an_opener_exception_leaves_no_exception_chain(where: str) -> None:
     with pytest.raises(DiscoveryError, match="RuntimeError") as info:
         discover(ISSUER, opener=opener)
     _assert_no_url_anywhere(info.value, "secret", "user:", SECRET_URL_TEXT)
+
+
+@pytest.mark.parametrize("where", ["discovery", "jwks_uri"])
+@pytest.mark.parametrize(
+    "make", [lambda url: TimeoutError(url), lambda url: urllib.error.URLError(TimeoutError(url))], ids=["timeout", "url"]
+)
+def test_a_socket_timeout_of_the_opener_is_the_timeout_error_without_context(where: str, make: Any) -> None:
+    routes = good_routes()
+    target = OIDC_URL if where == "discovery" else METADATA["jwks_uri"]
+    routes[target] = make(f"{target} {SECRET_URL_TEXT}")
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="timed out") as info:
+        discover(ISSUER, opener=opener)
+    _assert_no_url_anywhere(info.value, "secret", "jwks.json", "openid-configuration")
+
+
+@pytest.mark.parametrize("shown", ["jwks_uri", '"https://issuer.example/.well-known/openid-configuration"'])
+def test_an_opener_exception_after_the_deadline_is_the_timeout_error_without_context(
+    clock: FakeClock, shown: str
+) -> None:
+    # _fetch_body is called directly: through discover() the waiting thread may see the deadline first and
+    # raise the timeout itself, outside any except block.
+    from rakomi.discovery import _Connections, _fetch_body
+
+    class LateFailure(FakeOpener):
+        def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
+            self.requests.append((request, timeout))
+            clock.now += 100.0
+            raise RuntimeError(f"{request.full_url} {SECRET_URL_TEXT}")
+
+    url = METADATA["jwks_uri"]
+    with pytest.raises(DiscoveryError, match="timed out") as info:
+        _fetch_body(url, shown, LateFailure({}), clock.now + 5.0, 5.0, _Connections())
+    _assert_no_url_anywhere(info.value, "secret", "jwks.json")

@@ -438,11 +438,16 @@ def _fetch_body(
         # information or its host. The error is raised after this block, so it has no __context__ either.
         # Every request is given the time left as its socket timeout, so a socket timeout means the
         # deadline has (all but) passed: it stops discovery like the deadline itself, never a fall-through.
-        if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
-            raise _TimedOut(f"discovery timed out after {timeout:g} s") from None
-        _time_left(deadline, timeout)
+        # Neither is raised here: an exception raised inside this block would keep ``exc`` as its
+        # __context__ (``from None`` only hides it from the traceback text).
         code = getattr(exc, "code", None) if isinstance(exc, urllib.error.HTTPError) else None
-        if type(code) is int:
+        if (
+            isinstance(exc, TimeoutError)
+            or isinstance(getattr(exc, "reason", None), TimeoutError)
+            or deadline - _monotonic() <= 0
+        ):
+            failure = _TimedOut(f"discovery timed out after {timeout:g} s")
+        elif type(code) is int:
             failure = (_NotFound if code == 404 else _FetchRefused)(f"{shown} answered HTTP {code}")
         else:
             failure = _FetchRefused(f"could not fetch {shown}: {type(exc).__name__}")

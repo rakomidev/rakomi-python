@@ -3,6 +3,26 @@
 Every distribution of this repository (`rakomi`, `rakomi-sdk`, `rakomi-cli`, `rakomi-mcp`) shares
 one version.
 
+## 0.2.2
+
+Security: fixes from the review of 0.2.1's discovery.
+
+- Issuers and member names in error messages escape every character of the Unicode categories Cc,
+  Cf, Zl and Zp (DEL, NEL, C1 controls, bidirectional controls such as U+202E, U+2028 and U+2029)
+  and every lone surrogate as `\uxxxx`. Before, only the C0 controls were escaped.
+- At most 64 request threads run at once, those `discover` stopped waiting for included. Over that,
+  `discover` raises `DiscoveryError` without making a request, and does not move on to the next URL.
+  An `opener` you pass that does not build on urllib's HTTP handlers is not shut down at the
+  deadline: its thread and socket stay until the server ends the request (see the README).
+- A request whose deadline has passed opens no connection, and its connections are shut down also
+  when the deadline passes between starting the request thread and waiting for it.
+- A body that starts as a JSON object and holds a `\u` escape of an unpaired UTF-16 surrogate (such
+  as `"\ud800"`), or nests more than 500 levels deep, stops discovery, also when the rest of it is
+  malformed, as in every Rakomi SDK. Before, such an object was read (and could be returned), and a
+  malformed one moved on to the next URL. A deep array, a body that is not UTF-8 and other invalid
+  JSON still move on.
+- Tests: wider margins for the wall-clock deadline tests.
+
 ## 0.2.1
 
 Security: fixes from the review of 0.2.0's discovery.

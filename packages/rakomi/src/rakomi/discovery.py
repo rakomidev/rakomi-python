@@ -319,6 +319,33 @@ def _default_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(_RefuseRedirects(), _HTTPHandler(), _HTTPSHandler())
 
 
+class _Slot:
+    """Who gives back one slot of ``_fetch_slots``: the worker thread once it began its request, otherwise the
+    thread that took the slot. Exactly one of them does, whenever start() is interrupted."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._begun = False
+        self._cancelled = False
+
+    def begin(self) -> bool:
+        """Called first by the worker: True when it now holds the slot, False when it must not run."""
+        with self._lock:
+            if self._cancelled:
+                return False
+            self._begun = True
+            return True
+
+    def cancel(self) -> bool:
+        """True when the slot was given back here (no worker began); False when the worker holds it."""
+        with self._lock:
+            if self._begun:
+                return False
+            self._cancelled = True
+        _fetch_slots.release()
+        return True
+
+
 def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline: float, timeout: float) -> _T:
     """Runs ``work`` (one whole request: name resolution, connect, TLS, headers and body) and gives up when
     the deadline passes, whichever step it is in.
@@ -328,35 +355,42 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
     At most ``_MAX_FETCH_THREADS`` such threads run at once, those discovery gave up on included; over
     that, discovery stops with :class:`DiscoveryError` and no request is made.
     """
+    slot: Optional[_Slot] = None
     if not _fetch_slots.acquire(blocking=False):
         raise _Overloaded(f"more than {_MAX_FETCH_THREADS} discovery requests are still running")
-    outcome: dict[str, Any] = {}
-    released = threading.Lock()
-
-    def release_slot() -> None:
-        # Exactly once: start() can raise after the thread began (an interrupt while it waits for the
-        # thread to signal its start), and then both the thread and the failed start() release.
-        if released.acquire(blocking=False):
-            _fetch_slots.release()
-
-    def run() -> None:
-        try:
-            outcome["value"] = work()
-        except BaseException as exc:  # handed over to the waiting thread
-            outcome["error"] = exc
-        finally:
-            release_slot()
-
-    worker = threading.Thread(target=run, name="rakomi-discovery-fetch", daemon=True)
+    # The try starts right after the acquire, so an interrupt (KeyboardInterrupt, a signal handler raising)
+    # anywhere from here to a running worker cannot leave the slot taken.
+    could_not_start = False
     try:
+        slot = held = _Slot()
+        outcome: dict[str, Any] = {}
+
+        def run() -> None:
+            if not held.begin():
+                return  # start() was interrupted and gave the slot back before this thread ran
+            try:
+                outcome["value"] = work()
+            except BaseException as exc:  # handed over to the waiting thread
+                outcome["error"] = exc
+            finally:
+                _fetch_slots.release()
+
+        worker = threading.Thread(target=run, name="rakomi-discovery-fetch", daemon=True)
         worker.start()
-    except RuntimeError:
-        # No thread could be started: discovery stops, as when too many requests are running.
-        release_slot()
-        raise _Overloaded("could not start a discovery request thread") from None
-    except BaseException:
-        release_slot()
-        raise
+    except BaseException as exc:
+        if slot is None or slot.cancel():
+            # No worker runs: the slot was given back. A RuntimeError means no thread could be started:
+            # discovery stops, as when too many requests are running.
+            if not isinstance(exc, RuntimeError):
+                raise
+            could_not_start = True
+        else:
+            # start() was interrupted after the worker began its request: the worker keeps the slot until
+            # the request ends, and the request is cut short.
+            connections.abort()
+            raise
+    if could_not_start:
+        raise _Overloaded("could not start a discovery request thread")
     try:
         worker.join(_time_left(deadline, timeout))
     finally:

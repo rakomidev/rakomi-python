@@ -1145,3 +1145,82 @@ def test_an_opener_exception_after_the_deadline_is_the_timeout_error_without_con
     with pytest.raises(DiscoveryError, match="timed out") as info:
         _fetch_body(url, shown, LateFailure({}), clock.now + 5.0, 5.0, _Connections())
     _assert_no_url_anywhere(info.value, "secret", "jwks.json")
+
+
+def test_an_interrupt_before_the_thread_is_started_releases_its_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from rakomi.discovery import _Connections, _within_deadline
+
+    slots = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
+
+    def interrupted(*args: Any, **kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    # Stands in for an interrupt landing anywhere between the acquire and the start of the thread.
+    monkeypatch.setattr(threading, "Thread", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _within_deadline(lambda: None, _Connections(), discovery_module._monotonic() + 5.0, 5.0)
+    assert slots._value == 2  # type: ignore[attr-defined]
+
+
+def test_an_interrupt_of_start_before_the_thread_runs_releases_its_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from rakomi.discovery import _Connections, _within_deadline
+
+    slots = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
+
+    def interrupted(self: threading.Thread) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(threading.Thread, "start", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _within_deadline(lambda: None, _Connections(), discovery_module._monotonic() + 5.0, 5.0)
+    assert slots._value == 2  # type: ignore[attr-defined]
+
+
+def test_an_interrupt_of_start_while_the_request_runs_keeps_the_slot_until_it_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from rakomi.discovery import _Connections, _within_deadline
+
+    slots = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
+    entered = threading.Event()
+    finish = threading.Event()
+    real_start = threading.Thread.start
+    started: list[threading.Thread] = []
+
+    def request() -> None:
+        entered.set()
+        finish.wait(5)
+
+    def start_then_interrupt(self: threading.Thread) -> None:
+        real_start(self)
+        started.append(self)
+        assert entered.wait(5)
+        raise KeyboardInterrupt
+
+    class Recorded(_Connections):
+        aborted = 0
+
+        def abort(self) -> None:
+            Recorded.aborted += 1
+            super().abort()
+
+    monkeypatch.setattr(threading.Thread, "start", start_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _within_deadline(request, Recorded(), discovery_module._monotonic() + 5.0, 5.0)
+    # The request still runs: its slot stays taken and its connections are shut down.
+    assert started[0].is_alive()
+    assert slots._value == 1  # type: ignore[attr-defined]
+    assert Recorded.aborted == 1
+    finish.set()
+    started[0].join(5)
+    assert not started[0].is_alive()
+    assert slots._value == 2  # type: ignore[attr-defined]

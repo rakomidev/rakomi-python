@@ -861,3 +861,27 @@ def test_closing_brackets_at_depth_zero_cannot_hide_the_depth_that_follows(close
     with pytest.raises(DiscoveryError, match="nested too deep"):
         discover(ISSUER, opener=opener)
     assert requested(opener) == [AS_URL]
+
+
+@pytest.mark.parametrize("unit", ["a", "\\n", "\\ud83d\\ude00", '\\"'])
+def test_a_string_of_almost_1_mib_is_scanned_in_constant_memory(unit: str) -> None:
+    import tracemalloc
+
+    from rakomi.discovery import _refusal
+
+    room = MAX_DOCUMENT_BYTES - len(AS_BODY) - 16
+    body = '{"x": "' + unit * (room // len(unit)) + '", ' + AS_BODY[1:]
+    assert len(body.encode()) <= MAX_DOCUMENT_BYTES
+    tracemalloc.start()
+    try:
+        assert _refusal(body) is None
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 64 * 1024
+
+    routes = good_routes()
+    routes[AS_URL] = (200, body.encode())
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, METADATA["jwks_uri"]]

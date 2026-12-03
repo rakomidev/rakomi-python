@@ -72,9 +72,13 @@ _MESSAGE_LIMIT = 80
 _MAX_DEPTH = 500
 """Deepest nesting of arrays and objects a document may have; well within what :mod:`json` parses."""
 
-# A string (closed or running to the end of a malformed body) or a bracket outside strings.
-_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"?|[\[\]{}]', re.S)
-_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|.)", re.S)
+# The scan before parsing looks for these one at a time: outside strings, a quote that opens a string or a
+# bracket; inside a string, an escape or the closing quote. Neither pattern repeats a group, so the regex
+# engine keeps no backtracking state per character and a 1 MiB body is scanned in linear time and constant
+# memory (a pattern matching a whole string, (?:[^"\\]|\\.)* or its unrolled form, keeps one per character
+# or per escape).
+_OUTSIDE_STRING = re.compile(r'["\[\]{}]')
+_INSIDE_STRING = re.compile(r'\\(?:u([0-9a-fA-F]{4})|.)|"', re.S)
 
 _MAX_FETCH_THREADS = 64
 # Requests run in threads (see _within_deadline); a thread holds one slot until its request ends, also
@@ -418,40 +422,48 @@ def _fetch_body(
         raise DiscoveryError(f"could not fetch {shown}: {type(exc).__name__}") from None
 
 
-def _has_unpaired_surrogate(string: str) -> bool:
-    """Whether a JSON string token holds a ``\\u`` escape of a UTF-16 surrogate that is not half of a pair."""
-    high_end = -1  # where the escape of a high surrogate waiting for its low half ends
-    for escape in _ESCAPE.finditer(string):
-        unit = int(escape.group(1), 16) if escape.group(1) else None
-        if high_end != -1:
-            if unit is not None and 0xDC00 <= unit <= 0xDFFF and escape.start() == high_end:
-                high_end = -1
-                continue
-            return True
-        if unit is not None and 0xD800 <= unit <= 0xDBFF:
-            high_end = escape.end()
-        elif unit is not None and 0xDC00 <= unit <= 0xDFFF:
-            return True
-    return high_end != -1
-
-
 def _refusal(text: str) -> Optional[str]:
     """Why a body is refused although it may start as a JSON object, found before parsing so the rest may
     be malformed: more than ``_MAX_DEPTH`` arrays and objects inside one another (brackets outside
-    strings), or a string holding a ``\\u`` escape of an unpaired UTF-16 surrogate; ``None`` otherwise."""
+    strings), or a string holding a ``\\u`` escape of an unpaired UTF-16 surrogate; ``None`` otherwise.
+
+    The depth never goes below zero, so closing brackets before the first opening one hide nothing. A
+    string that runs to the end of a malformed body is checked up to there."""
     depth = 0
-    for match in _TOKEN.finditer(text):
-        token = match.group()
-        if token[0] == '"':
-            if "\\u" in token and _has_unpaired_surrogate(token):
-                return "holding an unpaired surrogate escape"
-        elif token in "[{":
+    pos = 0
+    while True:
+        match = _OUTSIDE_STRING.search(text, pos)
+        if match is None:
+            return None
+        pos = match.end()
+        char = match.group()
+        if char == '"':
+            high_end = -1  # where the escape of a high surrogate waiting for its low half ends
+            while True:
+                escape = _INSIDE_STRING.search(text, pos)
+                if escape is None:
+                    return "holding an unpaired surrogate escape" if high_end != -1 else None
+                pos = escape.end()
+                if escape.group() == '"':
+                    if high_end != -1:
+                        return "holding an unpaired surrogate escape"
+                    break
+                unit = int(escape.group(1), 16) if escape.group(1) else None
+                if high_end != -1:
+                    if unit is not None and 0xDC00 <= unit <= 0xDFFF and escape.start() == high_end:
+                        high_end = -1
+                        continue
+                    return "holding an unpaired surrogate escape"
+                if unit is not None and 0xD800 <= unit <= 0xDBFF:
+                    high_end = escape.end()
+                elif unit is not None and 0xDC00 <= unit <= 0xDFFF:
+                    return "holding an unpaired surrogate escape"
+        elif char in "[{":
             depth += 1
             if depth > _MAX_DEPTH:
                 return "nested too deep"
         else:
             depth = max(0, depth - 1)
-    return None
 
 
 def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: float) -> dict[str, Any]:

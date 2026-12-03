@@ -3,6 +3,25 @@
 Every distribution of this repository (`rakomi`, `rakomi-sdk`, `rakomi-cli`, `rakomi-mcp`) shares
 one version.
 
+## 0.2.1
+
+Security: fixes from the review of 0.2.0's discovery.
+
+- The `timeout` deadline now bounds every step of each request: name resolution, connecting, TLS
+  and the response headers as well as the body. Before, those steps were bounded only by a socket
+  timeout per read, so a server sending its headers slowly could hold `discover` far past the
+  deadline. A caller's `opener` is bounded the same way.
+- A socket timeout (also wrapped in `URLError`) stops discovery as the deadline does; when it came
+  just before the deadline it used to move on to the next URL.
+- Breaking: every key in the JWKS must carry a string `kty`, as in the other Rakomi SDKs.
+- An error while fetching the JWKS names the field `jwks_uri` only; it showed the URL read from the
+  metadata document, which 0.2.0 already said it no longer did.
+- A member name read from a metadata document appears in an error message quoted, escaped and cut
+  after 80 characters, as the issuer does.
+- A metadata document whose root is a JSON object nested too deep to parse stops discovery instead
+  of moving on to the next URL: an object was received, as in every Rakomi SDK. Other invalid JSON,
+  a too-deep array included, still moves on.
+
 ## 0.2.0
 
 Security: discovery checks every metadata document the same way, and the URLs in it more strictly.

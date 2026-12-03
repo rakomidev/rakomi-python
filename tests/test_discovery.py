@@ -83,7 +83,8 @@ def test_refuses_bad_supported_list(value: object) -> None:
         discover(ISSUER, opener=FakeOpener(good_routes(metadata)))
 
 
-@pytest.mark.parametrize("jwks", [{}, {"keys": "x"}, {"keys": [1]}, {"keys": []}, [1]])
+@pytest.mark.parametrize("jwks", [{}, {"keys": "x"}, {"keys": [1]}, {"keys": []}, [1], {"keys": [{"kid": "k1"}]},
+                                  {"keys": [{"kty": "RSA"}, {"kty": None}]}, {"keys": [{"kty": 1}]}])
 def test_refuses_bad_jwks(jwks: object) -> None:
     with pytest.raises(DiscoveryError):
         discover(ISSUER, opener=FakeOpener(good_routes(jwks=jwks)))
@@ -386,6 +387,10 @@ def test_default_opener_refuses_a_redirect_without_showing_its_target() -> None:
     "http://localhost.:3001",
     "http://localhost.example.com",
     "http://127.0.0.2",
+    "http://127.0.0.1.evil.com",
+    "http://127.0.0.1.evil.com:3001/t/x",
+    "http://[::ffff:127.0.0.1]",
+    "http://[::ffff:127.0.0.1]:3001",
     "http://[0:0:0:0:0:0:0:1]:3001",
     "http://::1",
     "http://::1:3001/t/x",
@@ -425,7 +430,8 @@ def test_accepts_plain_http_on_a_loopback_issuer(base: str) -> None:
     assert discover(issuer, opener=opener).issuer == issuer
 
 
-@pytest.mark.parametrize("url", ["http://issuer.example/x", "http://localhost.:3001/x", "http://127.0.0.2/x"])
+@pytest.mark.parametrize("url", ["http://issuer.example/x", "http://localhost.:3001/x", "http://127.0.0.2/x",
+                                 "http://127.0.0.1.evil.com/x", "http://[::ffff:127.0.0.1]:3001/x"])
 def test_loopback_issuer_refuses_http_endpoint_on_another_host(url: str) -> None:
     base = "http://localhost:3001"
     as_url = f"{base}/.well-known/oauth-authorization-server"
@@ -522,3 +528,103 @@ def test_body_cap_holds_while_reading_without_a_length() -> None:
     with pytest.raises(DiscoveryError, match="more than"):
         discover(ISSUER, opener=EndlessOpener({}))
     assert sum(reads) <= 2 * (MAX_DOCUMENT_BYTES + 1)
+
+
+def test_deadline_bounds_an_opener_that_never_answers() -> None:
+    import threading
+    import time
+
+    release = threading.Event()
+
+    class Hanging(FakeOpener):
+        def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
+            self.requests.append((request, timeout))
+            release.wait(30)
+            raise TimeoutError("released")
+
+    opener = Hanging(good_routes())
+    started = time.monotonic()
+    try:
+        with pytest.raises(DiscoveryError, match="timed out"):
+            discover(ISSUER, opener=opener, timeout=0.5)
+    finally:
+        release.set()
+    assert time.monotonic() - started < 1.5
+    assert requested(opener) == [AS_URL]
+
+
+@pytest.mark.parametrize("exc", [TimeoutError("timed out"), urllib.error.URLError(TimeoutError("timed out"))])
+def test_socket_timeout_just_before_the_deadline_stops_discovery(exc: BaseException) -> None:
+    routes = good_routes()
+    routes[AS_URL] = exc
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="timed out"):
+        discover(ISSUER, opener=opener, timeout=10.0)
+    assert requested(opener) == [AS_URL]
+
+
+SECRET_JWKS_URI = "https://keys.example/jwks-secret-path?sig=token-in-query"
+
+
+@pytest.mark.parametrize("failure", [
+    (500, b"{}"),
+    (302, b""),
+    (200, b"not json"),
+    (200, b"[1]"),
+    (200, JWKS, "https://elsewhere.example/jwks"),
+    (200, b" " * (MAX_DOCUMENT_BYTES + 1)),
+    urllib.error.URLError("refused"),
+    http.client.IncompleteRead(b""),
+])
+def test_jwks_uri_value_never_appears_in_error_messages(failure: object) -> None:
+    routes = as_routes(dict(AS_METADATA, jwks_uri=SECRET_JWKS_URI))
+    routes[SECRET_JWKS_URI] = failure
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=FakeOpener(routes))
+    message = str(info.value)
+    assert "jwks_uri" in message
+    assert "keys.example" not in message and "secret" not in message and "token" not in message
+
+
+def test_redirected_jwks_message_names_the_field_only() -> None:
+    request = urllib.request.Request(SECRET_JWKS_URI)
+    with pytest.raises(DiscoveryError) as info:
+        _RefuseRedirects().redirect_request(request, None, 302, "Found", {}, "https://evil.example/")
+    assert "keys.example" not in str(info.value)
+
+
+def test_member_names_from_the_document_are_escaped_and_cut_in_messages() -> None:
+    name = "x\n\x1b[31m" + "a" * 200 + "_endpoint"
+    opener = FakeOpener(as_routes(dict(AS_METADATA, **{name: "http://issuer.example/x"})))
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    message = str(info.value)
+    assert "\n" not in message and "\x1b" not in message
+    assert json.dumps(name[:80], ensure_ascii=False)[:-1] + "…\"" in message
+    assert "a" * 81 not in message
+    assert requested(opener) == [AS_URL]
+
+
+def test_list_member_name_is_quoted_in_messages() -> None:
+    opener = FakeOpener(as_routes(dict(AS_METADATA, scopes_supported="openid")))
+    with pytest.raises(DiscoveryError, match='"scopes_supported" must be a list of strings'):
+        discover(ISSUER, opener=opener)
+
+
+@pytest.mark.parametrize("body", [b'{"a":' * 100_000 + b"1" + b"}" * 100_000, b' \n{"a":' + b"[" * 100_000])
+def test_object_nested_too_deep_stops_discovery(body: bytes) -> None:
+    routes = good_routes()
+    routes[AS_URL] = (200, body)
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="nested too deep"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]
+
+
+def test_object_with_a_nul_key_is_read() -> None:
+    opener = FakeOpener(as_routes(dict(AS_METADATA, **{"\u0000": 1, "a\u0000b": "x"})))
+    assert discover(ISSUER, opener=opener).metadata["\u0000"] == 1
+    opener = FakeOpener(as_routes(dict(AS_METADATA, issuer="https://other.example", **{"\u0000": 1})))
+    with pytest.raises(DiscoveryError, match="issuer"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]

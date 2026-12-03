@@ -6,9 +6,11 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import re
 import socket
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -66,6 +68,19 @@ LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
 """The only hosts plain ``http`` is accepted for, and only when the issuer is on one of them."""
 
 _MESSAGE_LIMIT = 80
+
+_MAX_DEPTH = 500
+"""Deepest nesting of arrays and objects a document may have; well within what :mod:`json` parses."""
+
+# A string (closed or running to the end of a malformed body) or a bracket outside strings.
+_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"?|[\[\]{}]', re.S)
+_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|.)", re.S)
+
+_MAX_FETCH_THREADS = 64
+# Requests run in threads (see _within_deadline); a thread holds one slot until its request ends, also
+# when discovery stopped waiting for it, so requests a server keeps hanging cannot pile up threads and
+# sockets without bound.
+_fetch_slots = threading.BoundedSemaphore(_MAX_FETCH_THREADS)
 _READ_CHUNK = 64 * 1024
 _DIGITS = frozenset("0123456789")
 
@@ -85,6 +100,10 @@ class _NotFound(DiscoveryError):
 
 class _TimedOut(DiscoveryError):
     """The deadline of the discovery call passed."""
+
+
+class _Overloaded(DiscoveryError):
+    """Too many requests are still running; discovery stops rather than trying the next URL."""
 
 
 class _ObjectRefused(DiscoveryError):
@@ -113,8 +132,25 @@ class Discovery:
         return str(self.metadata["jwks_uri"])
 
 
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
+
+
+def _escape_unsafe(char: str) -> str:
+    """``char`` as ``\\uXXXX`` escapes (a surrogate pair above U+FFFF) when it is a control, format,
+    line or paragraph separator character or a lone surrogate; otherwise unchanged."""
+    if unicodedata.category(char) not in _ESCAPED_CATEGORIES:
+        return char
+    code = ord(char)
+    if code > 0xFFFF:
+        code -= 0x10000
+        return f"\\u{0xD800 + (code >> 10):04x}\\u{0xDC00 + (code & 0x3FF):04x}"
+    return f"\\u{code:04x}"
+
+
 def _shown(value: str) -> str:
-    """``value`` as it may appear in an error message: no user information, at most 80 characters, quoted.
+    """``value`` as it may appear in an error message: no user information, at most 80 characters, quoted,
+    and every character of the Unicode categories Cc, Cf, Zl and Zp (DEL, C1 controls, NEL, bidirectional
+    controls, U+2028, U+2029) and every lone surrogate escaped.
 
     Used for every value and member name taken from the caller or a fetched document."""
     scheme_end = value.find("://")
@@ -127,7 +163,7 @@ def _shown(value: str) -> str:
             value = value[:start] + value[at + 1 :]
     if len(value) > _MESSAGE_LIMIT:
         value = value[:_MESSAGE_LIMIT] + "…"
-    return json.dumps(value, ensure_ascii=False)
+    return "".join(_escape_unsafe(char) for char in json.dumps(value, ensure_ascii=False))
 
 
 def _split_url(value: object, what: str, *, issuer: bool) -> tuple[str, str, str, str]:
@@ -213,18 +249,22 @@ class _Connections:
         connect = connection.connect
 
         def connect_unless_aborted() -> None:
-            # Name resolution cannot be interrupted; a connection that completes after the deadline is
-            # closed at once instead of being used.
+            # No connection starts once the deadline has passed. Name resolution cannot be interrupted;
+            # a connection that completes after the deadline is closed at once instead of being used.
+            self._raise_if_aborted(connection)
             connect()
-            with self._lock:
-                aborted = self._aborted
-            if aborted:
-                connection.close()
-                raise OSError("discovery deadline passed")
+            self._raise_if_aborted(connection)
 
         connection.connect = connect_unless_aborted  # type: ignore[method-assign]
         with self._lock:
             self._open.append(connection)
+
+    def _raise_if_aborted(self, connection: http.client.HTTPConnection) -> None:
+        with self._lock:
+            aborted = self._aborted
+        if aborted:
+            connection.close()
+            raise OSError("discovery deadline passed")
 
     def abort(self) -> None:
         with self._lock:
@@ -274,7 +314,11 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
 
     A socket timeout bounds one operation only, and name resolution has none, so the request runs in a
     daemon thread that is waited for at most the time left; on expiry its connections are shut down.
+    At most ``_MAX_FETCH_THREADS`` such threads run at once, those discovery gave up on included; over
+    that, discovery stops with :class:`DiscoveryError` and no request is made.
     """
+    if not _fetch_slots.acquire(blocking=False):
+        raise _Overloaded(f"more than {_MAX_FETCH_THREADS} discovery requests are still running")
     outcome: dict[str, Any] = {}
 
     def run() -> None:
@@ -282,12 +326,22 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
             outcome["value"] = work()
         except BaseException as exc:  # handed over to the waiting thread
             outcome["error"] = exc
+        finally:
+            _fetch_slots.release()
 
     worker = threading.Thread(target=run, name="rakomi-discovery-fetch", daemon=True)
-    worker.start()
-    worker.join(_time_left(deadline, timeout))
+    try:
+        worker.start()
+    except BaseException:
+        _fetch_slots.release()
+        raise
+    try:
+        worker.join(_time_left(deadline, timeout))
+    finally:
+        # Also when the deadline passed between start() and join(), or the wait was interrupted.
+        if worker.is_alive():
+            connections.abort()
     if worker.is_alive():
-        connections.abort()
         raise _TimedOut(f"discovery timed out after {timeout:g} s")
     if "error" in outcome:
         raise outcome["error"]
@@ -362,6 +416,42 @@ def _fetch_body(
         raise DiscoveryError(f"could not fetch {shown}: {type(exc).__name__}") from None
 
 
+def _has_unpaired_surrogate(string: str) -> bool:
+    """Whether a JSON string token holds a ``\\u`` escape of a UTF-16 surrogate that is not half of a pair."""
+    high_end = -1  # where the escape of a high surrogate waiting for its low half ends
+    for escape in _ESCAPE.finditer(string):
+        unit = int(escape.group(1), 16) if escape.group(1) else None
+        if high_end != -1:
+            if unit is not None and 0xDC00 <= unit <= 0xDFFF and escape.start() == high_end:
+                high_end = -1
+                continue
+            return True
+        if unit is not None and 0xD800 <= unit <= 0xDBFF:
+            high_end = escape.end()
+        elif unit is not None and 0xDC00 <= unit <= 0xDFFF:
+            return True
+    return high_end != -1
+
+
+def _refusal(text: str) -> Optional[str]:
+    """Why a body is refused although it may start as a JSON object, found before parsing so the rest may
+    be malformed: more than ``_MAX_DEPTH`` arrays and objects inside one another (brackets outside
+    strings), or a string holding a ``\\u`` escape of an unpaired UTF-16 surrogate; ``None`` otherwise."""
+    depth = 0
+    for match in _TOKEN.finditer(text):
+        token = match.group()
+        if token[0] == '"':
+            if "\\u" in token and _has_unpaired_surrogate(token):
+                return "holding an unpaired surrogate escape"
+        elif token in "[{":
+            depth += 1
+            if depth > _MAX_DEPTH:
+                return "nested too deep"
+        else:
+            depth = max(0, depth - 1)
+    return None
+
+
 def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: float) -> dict[str, Any]:
     """Fetches one JSON object; ``shown`` names it in error messages (never a URL read from a document)."""
     connections = _Connections()
@@ -370,6 +460,16 @@ def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: 
     )
     try:
         text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise DiscoveryError(f"{shown} did not return valid JSON") from None
+    refusal = _refusal(text)
+    if refusal is not None:
+        # A body that starts as an object was received as one: it counts as read and stops discovery,
+        # malformed or not, as in every Rakomi SDK. Any other root moves on like other invalid JSON.
+        if text.lstrip(" \t\n\r").startswith("{"):
+            raise _ObjectRefused(f"{shown} returned a JSON object {refusal}")
+        raise DiscoveryError(f"{shown} did not return valid JSON")
+    try:
         document = json.loads(text)
     except RecursionError:
         # The parser gave up on nesting depth only. A root object was still received, so the document
@@ -377,7 +477,7 @@ def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: 
         if text.lstrip(" \t\n\r").startswith("{"):
             raise _ObjectRefused(f"{shown} returned a JSON object nested too deep") from None
         raise DiscoveryError(f"{shown} did not return valid JSON") from None
-    except (UnicodeDecodeError, ValueError):
+    except ValueError:
         raise DiscoveryError(f"{shown} did not return valid JSON") from None
     if not isinstance(document, dict):
         raise DiscoveryError(f"{shown} did not return a JSON object")
@@ -447,18 +547,24 @@ def discover(
     The metadata is read from the first of :func:`discovery_urls` that answers HTTP 200 with a JSON
     object: a URL that cannot be fetched or read (an error status, a redirect, more than
     :data:`MAX_DOCUMENT_BYTES`, invalid JSON, a value that is not an object) moves on to the next
-    one. A JSON object that is read (one nested too deep to parse included) must pass every check, or discovery stops without trying the
+    one. A JSON object that is read must pass every check, or discovery stops without trying the
     next URL: its ``issuer`` must be exactly ``issuer``; RFC 8414 metadata must carry the fields in
     :data:`REQUIRED_AUTHORIZATION_SERVER_METADATA`, an OpenID Connect document those in
     :data:`REQUIRED_METADATA`; ``jwks_uri`` and every ``*_endpoint`` member must be an ``https`` URL
     without user information (``http`` only on a loopback host, when the issuer is on one too); the
-    fields in :data:`STRING_LIST_FIELDS` must be lists of strings.
+    fields in :data:`STRING_LIST_FIELDS` must be lists of strings. A body that starts as a JSON object
+    and nests more than 500 levels deep, or holds a ``\\u`` escape of an unpaired UTF-16 surrogate, stops
+    discovery too, even when it is malformed; a body that is not UTF-8 moves on.
 
     ``timeout`` is the deadline in seconds of the whole call, all requests together, every step of
     each request included: name resolution, connecting, TLS, the response headers and the body.
 
     ``opener`` replaces the default :mod:`urllib.request` opener (for a proxy or tests); it should
-    refuse redirects as the default one does. A response answered from another URL is refused.
+    refuse redirects as the default one does. A response answered from another URL is refused. Each
+    request runs in a thread; when the deadline passes, the default opener's connections are shut down,
+    but a thread blocked in an opener that does not use urllib's HTTP handlers keeps running (and keeps
+    its socket) until the server ends the request. At most 64 request threads run at once; over that,
+    discovery stops with :class:`DiscoveryError`.
 
     Raises :class:`DiscoveryError` on any refusal.
     """
@@ -478,7 +584,7 @@ def discover(
     for url, required in ((as_url, REQUIRED_AUTHORIZATION_SERVER_METADATA), (oidc_url, REQUIRED_METADATA)):
         try:
             metadata = _fetch_json(url, _shown(url), opener, deadline, timeout)
-        except (_TimedOut, _ObjectRefused):
+        except (_TimedOut, _Overloaded, _ObjectRefused):
             raise
         except _NotFound:
             continue

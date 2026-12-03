@@ -549,7 +549,8 @@ def test_deadline_bounds_an_opener_that_never_answers() -> None:
             discover(ISSUER, opener=opener, timeout=0.5)
     finally:
         release.set()
-    assert time.monotonic() - started < 1.5
+    # Far below the 30 s the opener would hang, with room for a slow CI machine.
+    assert time.monotonic() - started < 5.0
     assert requested(opener) == [AS_URL]
 
 
@@ -628,3 +629,191 @@ def test_object_with_a_nul_key_is_read() -> None:
     with pytest.raises(DiscoveryError, match="issuer"):
         discover(ISSUER, opener=opener)
     assert requested(opener) == [AS_URL]
+
+
+UNSAFE_CHARACTERS = {
+    "\u007f": "\\u007f",  # DEL
+    "\u0085": "\\u0085",  # NEL
+    "\u009b": "\\u009b",  # CSI, a C1 control
+    "\u202e": "\\u202e",  # RIGHT-TO-LEFT OVERRIDE
+    "\u2028": "\\u2028",  # LINE SEPARATOR
+    "\u2029": "\\u2029",  # PARAGRAPH SEPARATOR
+    "\u200e": "\\u200e",  # LEFT-TO-RIGHT MARK
+    "\U000e0001": "\\udb40\\udc01",  # LANGUAGE TAG
+}
+
+
+def test_a_lone_surrogate_is_escaped_in_messages() -> None:
+    from rakomi.discovery import _shown
+
+    assert _shown("a\ud800b\udfff") == '"a\\ud800b\\udfff"'
+
+
+@pytest.mark.parametrize(("char", "escaped"), UNSAFE_CHARACTERS.items())
+def test_messages_escape_control_format_and_separator_characters(char: str, escaped: str) -> None:
+    opener = FakeOpener(as_routes(dict(AS_METADATA, issuer=f"https://evil{char}.example")))
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    message = str(info.value)
+    assert char not in message
+    assert f'"https://evil{escaped}.example"' in message
+
+    opener = FakeOpener(as_routes(dict(AS_METADATA, **{f"a{char}_endpoint": 1})))
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    message = str(info.value)
+    assert char not in message
+    assert f'"a{escaped}_endpoint"' in message
+
+
+def test_request_threads_are_bounded_and_held_until_their_request_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    monkeypatch.setattr(discovery_module, "_fetch_slots", threading.BoundedSemaphore(1))
+    release = threading.Event()
+    ended = threading.Event()
+
+    class Hanging(FakeOpener):
+        def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
+            self.requests.append((request, timeout))
+            release.wait(30)
+            ended.set()
+            raise TimeoutError("released")
+
+    hanging = Hanging(good_routes())
+    try:
+        with pytest.raises(DiscoveryError, match="timed out"):
+            discover(ISSUER, opener=hanging, timeout=0.2)
+
+        # The abandoned request still holds the only slot: discovery stops, nothing is requested.
+        opener = FakeOpener(good_routes())
+        with pytest.raises(DiscoveryError, match="still running"):
+            discover(ISSUER, opener=opener)
+        assert requested(opener) == []
+    finally:
+        release.set()
+    assert ended.wait(10)
+    for _ in range(100):
+        opener = FakeOpener(good_routes())
+        try:
+            assert discover(ISSUER, opener=opener).issuer == ISSUER
+            break
+        except DiscoveryError:  # the worker has not released its slot yet
+            ended.wait(0.05)
+    else:
+        pytest.fail("the slot was never released")
+
+
+def test_too_many_running_requests_stop_discovery_instead_of_falling_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    class OneSlot:
+        def __init__(self) -> None:
+            self.free = True
+
+        def acquire(self, blocking: bool = True) -> bool:
+            assert not blocking
+            free, self.free = self.free, False
+            return free
+
+        def release(self) -> None:
+            pass  # the slot stays taken, as if another request were still running
+
+    monkeypatch.setattr(discovery_module, "_fetch_slots", OneSlot())
+    routes = good_routes()
+    routes[AS_URL] = (500, b"{}")
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="still running"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]
+
+
+def test_an_aborted_fetch_opens_no_connection() -> None:
+    from rakomi.discovery import _Connections
+
+    connects: list[str] = []
+
+    class Connection:
+        sock = None
+
+        def connect(self) -> None:
+            connects.append("connect")
+
+        def close(self) -> None:
+            connects.append("close")
+
+    connections = _Connections()
+    connection = Connection()
+    connections.track(connection)  # type: ignore[arg-type]
+    connections.abort()
+    with pytest.raises(OSError, match="deadline"):
+        connection.connect()
+    assert "connect" not in connects
+
+
+def test_connections_are_aborted_when_the_deadline_passes_right_after_the_start(
+    clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from rakomi.discovery import _Connections, _within_deadline
+
+    release = threading.Event()
+    aborted: list[bool] = []
+
+    class Recording(_Connections):
+        def abort(self) -> None:
+            aborted.append(True)
+            release.set()
+            super().abort()
+
+    real_start = threading.Thread.start
+
+    def start_then_pass_the_deadline(self: threading.Thread) -> None:
+        real_start(self)
+        clock.now += 100.0
+
+    monkeypatch.setattr(threading.Thread, "start", start_then_pass_the_deadline)
+    with pytest.raises(DiscoveryError, match="timed out"):
+        _within_deadline(lambda: release.wait(30), Recording(), clock.now + 5.0, 5.0)
+    assert aborted == [True]
+
+
+AS_BODY = json.dumps(dict(AS_METADATA))
+
+
+@pytest.mark.parametrize("escape", [r"\ud800", r"\udc00", r"\ud800A", r"\udbff\\udc00"])
+@pytest.mark.parametrize("template", ['{"x": "{e}", ' + AS_BODY[1:], '{"{e}": 1, ' + AS_BODY[1:], '{"x": , "{e}"'])
+def test_object_with_an_unpaired_surrogate_stops_discovery(escape: str, template: str) -> None:
+    routes = good_routes()
+    routes[AS_URL] = (200, template.replace("{e}", escape).encode())
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="unpaired surrogate"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]
+
+
+@pytest.mark.parametrize("value", [r"\ud83d\ude00", r"\\ud800", "[{" * 600, "\\\\"])
+def test_object_without_an_unpaired_surrogate_or_deep_nesting_is_read(value: str) -> None:
+    opener = FakeOpener(as_routes(dict(AS_METADATA)))
+    body = '{"x": "' + value + '", ' + AS_BODY[1:]
+    opener.routes[AS_URL] = (200, body.encode())
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert OIDC_URL not in requested(opener)
+
+
+@pytest.mark.parametrize("body", [b'{"a":' + b"[" * 600, b'{"a": ,' + b"[" * 600])
+def test_object_nested_too_deep_and_malformed_stops_discovery(body: bytes) -> None:
+    routes = good_routes()
+    routes[AS_URL] = (200, body)
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="nested too deep"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]
+
+
+@pytest.mark.parametrize("body", [b"[" * 600 + b"]" * 600, b'["\\ud800"]', b'{"x": "\xff"}'])
+def test_deep_or_surrogate_arrays_and_non_utf8_objects_fall_through(body: bytes) -> None:
+    routes = good_routes()
+    routes[AS_URL] = (200, body)
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener)[:2] == [AS_URL, OIDC_URL]

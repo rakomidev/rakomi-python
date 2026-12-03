@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rakomi-cli"
-version = "0.2.1"
+version = "0.2.2"
 description = "Command-line tools for Rakomi: rakomi-discover prints an issuer's RFC 8414 or OpenID Connect metadata"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,7 +21,7 @@ classifiers = [
   "Topic :: Security",
   "Typing :: Typed",
 ]
-dependencies = ["rakomi>=0.2.1,<0.3"]
+dependencies = ["rakomi>=0.2.2,<0.3"]
 
 [project.scripts]
 rakomi-discover = "rakomi_cli.discover:main"

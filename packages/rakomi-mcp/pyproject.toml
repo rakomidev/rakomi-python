@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rakomi-mcp"
-version = "0.2.1"
+version = "0.2.2"
 description = "Early Rakomi package for MCP integrations; currently provides RFC 8414 and OpenID Connect discovery"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,7 +21,7 @@ classifiers = [
   "Topic :: Security",
   "Typing :: Typed",
 ]
-dependencies = ["rakomi>=0.2.1,<0.3"]
+dependencies = ["rakomi>=0.2.2,<0.3"]
 
 [project.urls]
 Homepage = "https://rakomi.com"

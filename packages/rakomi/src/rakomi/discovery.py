@@ -6,6 +6,7 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import re
 import socket
 import threading
 import time
@@ -67,6 +68,13 @@ LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
 """The only hosts plain ``http`` is accepted for, and only when the issuer is on one of them."""
 
 _MESSAGE_LIMIT = 80
+
+_MAX_DEPTH = 500
+"""Deepest nesting of arrays and objects a document may have; well within what :mod:`json` parses."""
+
+# A string (closed or running to the end of a malformed body) or a bracket outside strings.
+_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"?|[\[\]{}]', re.S)
+_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|.)", re.S)
 
 _MAX_FETCH_THREADS = 64
 # Requests run in threads (see _within_deadline); a thread holds one slot until its request ends, also
@@ -408,6 +416,42 @@ def _fetch_body(
         raise DiscoveryError(f"could not fetch {shown}: {type(exc).__name__}") from None
 
 
+def _has_unpaired_surrogate(string: str) -> bool:
+    """Whether a JSON string token holds a ``\\u`` escape of a UTF-16 surrogate that is not half of a pair."""
+    high_end = -1  # where the escape of a high surrogate waiting for its low half ends
+    for escape in _ESCAPE.finditer(string):
+        unit = int(escape.group(1), 16) if escape.group(1) else None
+        if high_end != -1:
+            if unit is not None and 0xDC00 <= unit <= 0xDFFF and escape.start() == high_end:
+                high_end = -1
+                continue
+            return True
+        if unit is not None and 0xD800 <= unit <= 0xDBFF:
+            high_end = escape.end()
+        elif unit is not None and 0xDC00 <= unit <= 0xDFFF:
+            return True
+    return high_end != -1
+
+
+def _refusal(text: str) -> Optional[str]:
+    """Why a body is refused although it may start as a JSON object, found before parsing so the rest may
+    be malformed: more than ``_MAX_DEPTH`` arrays and objects inside one another (brackets outside
+    strings), or a string holding a ``\\u`` escape of an unpaired UTF-16 surrogate; ``None`` otherwise."""
+    depth = 0
+    for match in _TOKEN.finditer(text):
+        token = match.group()
+        if token[0] == '"':
+            if "\\u" in token and _has_unpaired_surrogate(token):
+                return "holding an unpaired surrogate escape"
+        elif token in "[{":
+            depth += 1
+            if depth > _MAX_DEPTH:
+                return "nested too deep"
+        else:
+            depth = max(0, depth - 1)
+    return None
+
+
 def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: float) -> dict[str, Any]:
     """Fetches one JSON object; ``shown`` names it in error messages (never a URL read from a document)."""
     connections = _Connections()
@@ -416,6 +460,16 @@ def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: 
     )
     try:
         text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise DiscoveryError(f"{shown} did not return valid JSON") from None
+    refusal = _refusal(text)
+    if refusal is not None:
+        # A body that starts as an object was received as one: it counts as read and stops discovery,
+        # malformed or not, as in every Rakomi SDK. Any other root moves on like other invalid JSON.
+        if text.lstrip(" \t\n\r").startswith("{"):
+            raise _ObjectRefused(f"{shown} returned a JSON object {refusal}")
+        raise DiscoveryError(f"{shown} did not return valid JSON")
+    try:
         document = json.loads(text)
     except RecursionError:
         # The parser gave up on nesting depth only. A root object was still received, so the document
@@ -423,7 +477,7 @@ def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: 
         if text.lstrip(" \t\n\r").startswith("{"):
             raise _ObjectRefused(f"{shown} returned a JSON object nested too deep") from None
         raise DiscoveryError(f"{shown} did not return valid JSON") from None
-    except (UnicodeDecodeError, ValueError):
+    except ValueError:
         raise DiscoveryError(f"{shown} did not return valid JSON") from None
     if not isinstance(document, dict):
         raise DiscoveryError(f"{shown} did not return a JSON object")
@@ -493,12 +547,14 @@ def discover(
     The metadata is read from the first of :func:`discovery_urls` that answers HTTP 200 with a JSON
     object: a URL that cannot be fetched or read (an error status, a redirect, more than
     :data:`MAX_DOCUMENT_BYTES`, invalid JSON, a value that is not an object) moves on to the next
-    one. A JSON object that is read (one nested too deep to parse included) must pass every check, or discovery stops without trying the
+    one. A JSON object that is read must pass every check, or discovery stops without trying the
     next URL: its ``issuer`` must be exactly ``issuer``; RFC 8414 metadata must carry the fields in
     :data:`REQUIRED_AUTHORIZATION_SERVER_METADATA`, an OpenID Connect document those in
     :data:`REQUIRED_METADATA`; ``jwks_uri`` and every ``*_endpoint`` member must be an ``https`` URL
     without user information (``http`` only on a loopback host, when the issuer is on one too); the
-    fields in :data:`STRING_LIST_FIELDS` must be lists of strings.
+    fields in :data:`STRING_LIST_FIELDS` must be lists of strings. A body that starts as a JSON object
+    and nests more than 500 levels deep, or holds a ``\\u`` escape of an unpaired UTF-16 surrogate, stops
+    discovery too, even when it is malformed; a body that is not UTF-8 moves on.
 
     ``timeout`` is the deadline in seconds of the whole call, all requests together, every step of
     each request included: name resolution, connecting, TLS, the response headers and the body.

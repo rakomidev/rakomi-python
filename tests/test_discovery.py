@@ -775,3 +775,45 @@ def test_connections_are_aborted_when_the_deadline_passes_right_after_the_start(
     with pytest.raises(DiscoveryError, match="timed out"):
         _within_deadline(lambda: release.wait(30), Recording(), clock.now + 5.0, 5.0)
     assert aborted == [True]
+
+
+AS_BODY = json.dumps(dict(AS_METADATA))
+
+
+@pytest.mark.parametrize("escape", [r"\ud800", r"\udc00", r"\ud800A", r"\udbff\\udc00"])
+@pytest.mark.parametrize("template", ['{"x": "{e}", ' + AS_BODY[1:], '{"{e}": 1, ' + AS_BODY[1:], '{"x": , "{e}"'])
+def test_object_with_an_unpaired_surrogate_stops_discovery(escape: str, template: str) -> None:
+    routes = good_routes()
+    routes[AS_URL] = (200, template.replace("{e}", escape).encode())
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="unpaired surrogate"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]
+
+
+@pytest.mark.parametrize("value", [r"\ud83d\ude00", r"\\ud800", "[{" * 600, "\\\\"])
+def test_object_without_an_unpaired_surrogate_or_deep_nesting_is_read(value: str) -> None:
+    opener = FakeOpener(as_routes(dict(AS_METADATA)))
+    body = '{"x": "' + value + '", ' + AS_BODY[1:]
+    opener.routes[AS_URL] = (200, body.encode())
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert OIDC_URL not in requested(opener)
+
+
+@pytest.mark.parametrize("body", [b'{"a":' + b"[" * 600, b'{"a": ,' + b"[" * 600])
+def test_object_nested_too_deep_and_malformed_stops_discovery(body: bytes) -> None:
+    routes = good_routes()
+    routes[AS_URL] = (200, body)
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="nested too deep"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]
+
+
+@pytest.mark.parametrize("body", [b"[" * 600 + b"]" * 600, b'["\\ud800"]', b'{"x": "\xff"}'])
+def test_deep_or_surrogate_arrays_and_non_utf8_objects_fall_through(body: bytes) -> None:
+    routes = good_routes()
+    routes[AS_URL] = (200, body)
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener)[:2] == [AS_URL, OIDC_URL]

@@ -9,6 +9,7 @@ import math
 import socket
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -113,8 +114,25 @@ class Discovery:
         return str(self.metadata["jwks_uri"])
 
 
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
+
+
+def _escape_unsafe(char: str) -> str:
+    """``char`` as ``\\uXXXX`` escapes (a surrogate pair above U+FFFF) when it is a control, format,
+    line or paragraph separator character or a lone surrogate; otherwise unchanged."""
+    if unicodedata.category(char) not in _ESCAPED_CATEGORIES:
+        return char
+    code = ord(char)
+    if code > 0xFFFF:
+        code -= 0x10000
+        return f"\\u{0xD800 + (code >> 10):04x}\\u{0xDC00 + (code & 0x3FF):04x}"
+    return f"\\u{code:04x}"
+
+
 def _shown(value: str) -> str:
-    """``value`` as it may appear in an error message: no user information, at most 80 characters, quoted.
+    """``value`` as it may appear in an error message: no user information, at most 80 characters, quoted,
+    and every character of the Unicode categories Cc, Cf, Zl and Zp (DEL, C1 controls, NEL, bidirectional
+    controls, U+2028, U+2029) and every lone surrogate escaped.
 
     Used for every value and member name taken from the caller or a fetched document."""
     scheme_end = value.find("://")
@@ -127,7 +145,7 @@ def _shown(value: str) -> str:
             value = value[:start] + value[at + 1 :]
     if len(value) > _MESSAGE_LIMIT:
         value = value[:_MESSAGE_LIMIT] + "…"
-    return json.dumps(value, ensure_ascii=False)
+    return "".join(_escape_unsafe(char) for char in json.dumps(value, ensure_ascii=False))
 
 
 def _split_url(value: object, what: str, *, issuer: bool) -> tuple[str, str, str, str]:

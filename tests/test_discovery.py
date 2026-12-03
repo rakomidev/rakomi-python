@@ -628,3 +628,38 @@ def test_object_with_a_nul_key_is_read() -> None:
     with pytest.raises(DiscoveryError, match="issuer"):
         discover(ISSUER, opener=opener)
     assert requested(opener) == [AS_URL]
+
+
+UNSAFE_CHARACTERS = {
+    "\u007f": "\\u007f",  # DEL
+    "\u0085": "\\u0085",  # NEL
+    "\u009b": "\\u009b",  # CSI, a C1 control
+    "\u202e": "\\u202e",  # RIGHT-TO-LEFT OVERRIDE
+    "\u2028": "\\u2028",  # LINE SEPARATOR
+    "\u2029": "\\u2029",  # PARAGRAPH SEPARATOR
+    "\u200e": "\\u200e",  # LEFT-TO-RIGHT MARK
+    "\U000e0001": "\\udb40\\udc01",  # LANGUAGE TAG
+}
+
+
+def test_a_lone_surrogate_is_escaped_in_messages() -> None:
+    from rakomi.discovery import _shown
+
+    assert _shown("a\ud800b\udfff") == '"a\\ud800b\\udfff"'
+
+
+@pytest.mark.parametrize(("char", "escaped"), UNSAFE_CHARACTERS.items())
+def test_messages_escape_control_format_and_separator_characters(char: str, escaped: str) -> None:
+    opener = FakeOpener(as_routes(dict(AS_METADATA, issuer=f"https://evil{char}.example")))
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    message = str(info.value)
+    assert char not in message
+    assert f'"https://evil{escaped}.example"' in message
+
+    opener = FakeOpener(as_routes(dict(AS_METADATA, **{f"a{char}_endpoint": 1})))
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    message = str(info.value)
+    assert char not in message
+    assert f'"a{escaped}_endpoint"' in message

@@ -556,3 +556,33 @@ def test_socket_timeout_just_before_the_deadline_stops_discovery(exc: BaseExcept
     with pytest.raises(DiscoveryError, match="timed out"):
         discover(ISSUER, opener=opener, timeout=10.0)
     assert requested(opener) == [AS_URL]
+
+
+SECRET_JWKS_URI = "https://keys.example/jwks-secret-path?sig=token-in-query"
+
+
+@pytest.mark.parametrize("failure", [
+    (500, b"{}"),
+    (302, b""),
+    (200, b"not json"),
+    (200, b"[1]"),
+    (200, JWKS, "https://elsewhere.example/jwks"),
+    (200, b" " * (MAX_DOCUMENT_BYTES + 1)),
+    urllib.error.URLError("refused"),
+    http.client.IncompleteRead(b""),
+])
+def test_jwks_uri_value_never_appears_in_error_messages(failure: object) -> None:
+    routes = as_routes(dict(AS_METADATA, jwks_uri=SECRET_JWKS_URI))
+    routes[SECRET_JWKS_URI] = failure
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=FakeOpener(routes))
+    message = str(info.value)
+    assert "jwks_uri" in message
+    assert "keys.example" not in message and "secret" not in message and "token" not in message
+
+
+def test_redirected_jwks_message_names_the_field_only() -> None:
+    request = urllib.request.Request(SECRET_JWKS_URI)
+    with pytest.raises(DiscoveryError) as info:
+        _RefuseRedirects().redirect_request(request, None, 302, "Found", {}, "https://evil.example/")
+    assert "keys.example" not in str(info.value)

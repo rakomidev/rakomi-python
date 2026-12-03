@@ -186,9 +186,17 @@ def _check_document_url(value: object, what: str, issuer_loopback: bool) -> None
         raise DiscoveryError(f"{what} must be an https URL")
 
 
+class _Redirected(DiscoveryError):
+    """A response redirected; the fetch names the URL it asked for (or only the field it came from)."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(f"refused a redirect (HTTP {code})")
+        self.code = code
+
+
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        raise DiscoveryError(f"refused a redirect from {_shown(req.full_url)} (HTTP {code})")
+        raise _Redirected(code)
 
 
 class _Connections:
@@ -299,7 +307,7 @@ def _socket_of(response: Any) -> Any:
     return sock if callable(getattr(sock, "settimeout", None)) else None
 
 
-def _read_bounded(response: Any, url: str, deadline: float, timeout: float) -> bytes:
+def _read_bounded(response: Any, shown: str, deadline: float, timeout: float) -> bytes:
     # read1 returns what one read of the connection yields, so the deadline is checked between reads even
     # when a chunked body drips in; read would wait for the whole requested amount.
     read = getattr(response, "read1", None) or response.read
@@ -316,11 +324,13 @@ def _read_bounded(response: Any, url: str, deadline: float, timeout: float) -> b
             return b"".join(chunks)
         size += len(chunk)
         if size > MAX_DOCUMENT_BYTES:
-            raise DiscoveryError(f"{_shown(url)} returned more than {MAX_DOCUMENT_BYTES} bytes")
+            raise DiscoveryError(f"{shown} returned more than {MAX_DOCUMENT_BYTES} bytes")
         chunks.append(chunk)
 
 
-def _fetch_body(url: str, opener: Opener, deadline: float, timeout: float, connections: _Connections) -> bytes:
+def _fetch_body(
+    url: str, shown: str, opener: Opener, deadline: float, timeout: float, connections: _Connections
+) -> bytes:
     left = _time_left(deadline, timeout)
     request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     request._rakomi_connections = connections  # type: ignore[attr-defined]
@@ -328,37 +338,40 @@ def _fetch_body(url: str, opener: Opener, deadline: float, timeout: float, conne
         with opener.open(request, timeout=left) as response:
             status = getattr(response, "status", None)
             if status == 404:
-                raise _NotFound(f"{_shown(url)} answered HTTP 404")
+                raise _NotFound(f"{shown} answered HTTP 404")
             if status != 200:
-                raise DiscoveryError(f"{_shown(url)} answered HTTP {status}")
+                raise DiscoveryError(f"{shown} answered HTTP {status}")
             if response.geturl() != url:
-                raise DiscoveryError(f"{_shown(url)} was answered from another URL; redirects are refused")
-            return _read_bounded(response, url, deadline, timeout)
+                raise DiscoveryError(f"{shown} was answered from another URL; redirects are refused")
+            return _read_bounded(response, shown, deadline, timeout)
+    except _Redirected as exc:
+        raise DiscoveryError(f"refused a redirect from {shown} (HTTP {exc.code})") from None
     except DiscoveryError:
         raise
     except urllib.error.HTTPError as exc:
         error = _NotFound if exc.code == 404 else DiscoveryError
-        raise error(f"{_shown(url)} answered HTTP {exc.code}") from None
+        raise error(f"{shown} answered HTTP {exc.code}") from None
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
         # Every request is given the time left as its socket timeout, so a socket timeout means the
         # deadline has (all but) passed: it stops discovery like the deadline itself, never a fall-through.
         if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
             raise _TimedOut(f"discovery timed out after {timeout:g} s") from None
         _time_left(deadline, timeout)
-        raise DiscoveryError(f"could not fetch {_shown(url)}: {type(exc).__name__}") from None
+        raise DiscoveryError(f"could not fetch {shown}: {type(exc).__name__}") from None
 
 
-def _fetch_json(url: str, opener: Opener, deadline: float, timeout: float) -> dict[str, Any]:
+def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: float) -> dict[str, Any]:
+    """Fetches one JSON object; ``shown`` names it in error messages (never a URL read from a document)."""
     connections = _Connections()
     body = _within_deadline(
-        lambda: _fetch_body(url, opener, deadline, timeout, connections), connections, deadline, timeout
+        lambda: _fetch_body(url, shown, opener, deadline, timeout, connections), connections, deadline, timeout
     )
     try:
         document = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
-        raise DiscoveryError(f"{_shown(url)} did not return valid JSON") from None
+        raise DiscoveryError(f"{shown} did not return valid JSON") from None
     if not isinstance(document, dict):
-        raise DiscoveryError(f"{_shown(url)} did not return a JSON object")
+        raise DiscoveryError(f"{shown} did not return a JSON object")
     return document
 
 
@@ -455,7 +468,7 @@ def discover(
     last_error: Optional[DiscoveryError] = None
     for url, required in ((as_url, REQUIRED_AUTHORIZATION_SERVER_METADATA), (oidc_url, REQUIRED_METADATA)):
         try:
-            metadata = _fetch_json(url, opener, deadline, timeout)
+            metadata = _fetch_json(url, _shown(url), opener, deadline, timeout)
         except _TimedOut:
             raise
         except _NotFound:
@@ -467,6 +480,6 @@ def discover(
         break
     else:
         raise last_error or DiscoveryError(f"no discovery document found for {_shown(issuer)}")
-    jwks = _fetch_json(metadata["jwks_uri"], opener, deadline, timeout)
+    jwks = _fetch_json(metadata["jwks_uri"], "jwks_uri", opener, deadline, timeout)
     _validate_jwks(jwks)
     return Discovery(metadata=metadata, jwks=jwks)

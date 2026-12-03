@@ -817,3 +817,13 @@ def test_deep_or_surrogate_arrays_and_non_utf8_objects_fall_through(body: bytes)
     opener = FakeOpener(routes)
     assert discover(ISSUER, opener=opener).issuer == ISSUER
     assert requested(opener)[:2] == [AS_URL, OIDC_URL]
+
+
+@pytest.mark.parametrize("body", [b'{"x": "\xff", "a":' + b"[" * 600, b'{"x": "\xff\\ud800"}', b'\xff{"a":' + b"[" * 600])
+def test_non_utf8_object_falls_through_even_when_too_deep_or_holding_an_unpaired_surrogate(body: bytes) -> None:
+    # The UTF-8 check runs before the scan, so the scan's refusals never apply to a non-UTF-8 body.
+    routes = good_routes()
+    routes[AS_URL] = (200, body)
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, OIDC_URL, METADATA["jwks_uri"]]

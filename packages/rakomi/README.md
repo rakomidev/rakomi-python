@@ -63,7 +63,10 @@ that does not build on urllib's HTTP handlers is not shut down: its thread and s
 the server ends the request. At most 64 request threads run at once, those `discover` gave up on
 included; over that, `discover` raises `DiscoveryError` without making a request.
 
-Any refusal raises `DiscoveryError`. `discover` does not verify tokens.
+Any refusal raises `DiscoveryError`. When an `opener` you pass, or a response it returns, fails,
+the error names only the exception class (or an HTTP status that is a number), never its text, and
+carries no `__cause__` or `__context__`: that text could hold the URL or its host. `discover` does
+not verify tokens.
 
 ## Security
 

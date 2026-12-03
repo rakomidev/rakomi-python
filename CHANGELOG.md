@@ -3,6 +3,28 @@
 Every distribution of this repository (`rakomi`, `rakomi-sdk`, `rakomi-cli`, `rakomi-mcp`) shares
 one version.
 
+## 0.2.4
+
+Security: fixes from the review of 0.2.3's discovery.
+
+- An error from an `opener` you pass never shows its text: a `DiscoveryError` it raises is treated
+  like any other exception (the message names only its class; before, its text was passed on as
+  is), an `HTTPError` code or a response `status` that is not an integer is not shown (the message
+  says the status is not a number), and the `DiscoveryError` raised carries no `__context__` (before,
+  `from None` only hid the opener's exception from the traceback; it stayed reachable as
+  `__context__`, with the URL in its text).
+- The timeout error raised when an opener's exception is a socket timeout, or comes after the
+  deadline, carries no `__context__` either.
+- A request thread holds its slot until its request ends: when `start()` is interrupted after the
+  thread began its request, the slot stays taken and the request's connections are shut down; before,
+  the slot was given back while the request still ran. An interrupt between taking the slot and
+  starting the thread gives it back; before, it was lost.
+- A document that is not UTF-8 or not valid JSON, and a document URL Python's URL parser refuses,
+  raise a `DiscoveryError` with no `__context__`: before, the decoder's or parser's exception, which
+  holds the document's bytes or text (or quotes the URL), stayed reachable there.
+- Tests: no text of the opener's error, nor of anything in its exception chain, reaches the error
+  raised, on a discovery URL and on `jwks_uri`.
+
 ## 0.2.3
 
 Security: fixes from the review of 0.2.2's discovery.

@@ -360,18 +360,19 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
     At most ``_MAX_FETCH_THREADS`` such threads run at once, those discovery gave up on included; over
     that, discovery stops with :class:`DiscoveryError` and no request is made.
     """
-    slot: Optional[_Slot] = None
+    # The slot's owner exists before the slot is taken, so no interrupt (KeyboardInterrupt, a signal handler
+    # raising) can land between taking the slot and having something that gives it back.
+    slot = _Slot()
     if not _fetch_slots.acquire(blocking=False):
         raise _Overloaded(f"more than {_MAX_FETCH_THREADS} discovery requests are still running")
-    # The try starts right after the acquire, so an interrupt (KeyboardInterrupt, a signal handler raising)
-    # anywhere from here to a running worker cannot leave the slot taken.
+    # The try starts right after the acquire, so an interrupt anywhere from here to a running worker cannot
+    # leave the slot taken.
     could_not_start = False
     try:
-        slot = held = _Slot()
         outcome: dict[str, Any] = {}
 
         def run() -> None:
-            if not held.begin():
+            if not slot.begin():
                 return  # start() was interrupted and gave the slot back before this thread ran
             try:
                 outcome["value"] = work()
@@ -383,7 +384,7 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
         worker = threading.Thread(target=run, name="rakomi-discovery-fetch", daemon=True)
         worker.start()
     except BaseException as exc:
-        if slot is None or slot.cancel():
+        if slot.cancel():
             # No worker runs: the slot was given back. A RuntimeError means no thread could be started:
             # discovery stops, as when too many requests are running.
             if not isinstance(exc, RuntimeError):

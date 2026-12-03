@@ -1260,3 +1260,22 @@ def test_a_document_url_the_url_parser_refuses_leaves_no_parser_exception_in_the
         _assert_no_url_anywhere(exc, DOCUMENT_MARKER, "jwks.json")
     else:
         pytest.skip("this Python's urlsplit accepts a bracketed host that is not an IP address")
+
+
+def test_an_interrupt_while_the_slot_owner_is_made_takes_no_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from rakomi.discovery import _Connections, _within_deadline
+
+    slots = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
+
+    def interrupted() -> None:
+        raise KeyboardInterrupt
+
+    # Stands in for an interrupt landing while the slot's owner is made: before, that was after the acquire,
+    # with nothing yet to give the slot back.
+    monkeypatch.setattr(discovery_module, "_Slot", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _within_deadline(lambda: None, _Connections(), discovery_module._monotonic() + 5.0, 5.0)
+    assert slots._value == 2  # type: ignore[attr-defined]

@@ -995,7 +995,7 @@ def test_any_opener_exception_on_a_discovery_url_falls_through_without_its_text_
         discover(ISSUER, opener=opener)
     assert requested(opener) == [AS_URL, OIDC_URL]
     assert info.value.__cause__ is None
-    assert info.value.__suppress_context__ is True
+    assert info.value.__context__ is None
     assert "secret" not in str(info.value) and SECRET_URL_TEXT not in str(info.value)
     assert type(exc).__name__ in str(info.value)
 
@@ -1014,7 +1014,7 @@ def test_any_opener_exception_on_jwks_uri_stops_without_its_text_or_chain() -> N
         discover(ISSUER, opener=opener)
     assert requested(opener) == [AS_URL, OIDC_URL, METADATA["jwks_uri"]]
     assert info.value.__cause__ is None
-    assert info.value.__suppress_context__ is True
+    assert info.value.__context__ is None
     message = str(info.value)
     assert METADATA["jwks_uri"] not in message and "secret" not in message
     assert message == "could not fetch jwks_uri: RuntimeError"
@@ -1032,3 +1032,80 @@ def test_an_opener_exception_after_the_deadline_is_the_timeout_error(clock: Fake
         discover(ISSUER, opener=opener, timeout=5.0)
     assert requested(opener) == [AS_URL]
     assert ISSUER not in str(info.value)
+
+
+def _chain(exc: BaseException) -> list[BaseException]:
+    """The exception and every exception reachable from it through __cause__ and __context__."""
+    seen: list[BaseException] = []
+    todo: list[BaseException] = [exc]
+    while todo:
+        current = todo.pop()
+        if any(current is known for known in seen):
+            continue
+        seen.append(current)
+        todo.extend(e for e in (current.__cause__, current.__context__) if e is not None)
+    return seen
+
+
+def _assert_no_url_anywhere(exc: BaseException, *texts: str) -> None:
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    for linked in _chain(exc):
+        shown = f"{linked!s} {linked!r} {linked.args!r}"
+        for text in texts:
+            assert text not in shown
+
+
+@pytest.mark.parametrize("where", ["discovery", "jwks_uri"])
+def test_a_discovery_error_raised_by_the_opener_shows_only_its_class(where: str) -> None:
+    routes = good_routes()
+    targets = [AS_URL, OIDC_URL] if where == "discovery" else [METADATA["jwks_uri"]]
+    for target in targets:
+        routes[target] = DiscoveryError(f"{target} {SECRET_URL_TEXT}")
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    message = str(info.value)
+    assert message.endswith(": DiscoveryError")
+    assert "issuer.example/.well-known/jwks" not in message and "secret" not in message
+    _assert_no_url_anywhere(info.value, "secret", "jwks.json")
+
+
+@pytest.mark.parametrize("where", ["discovery", "jwks_uri"])
+def test_an_http_error_code_of_the_opener_that_is_not_a_number_is_not_shown(where: str) -> None:
+    routes = good_routes()
+    targets = [AS_URL, OIDC_URL] if where == "discovery" else [METADATA["jwks_uri"]]
+    for target in targets:
+        routes[target] = urllib.error.HTTPError(target, SECRET_URL_TEXT, "x", {}, None)  # type: ignore[arg-type]
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    assert "secret" not in str(info.value)
+    assert str(info.value).endswith(": HTTPError")
+    _assert_no_url_anywhere(info.value, "secret", "jwks.json")
+
+
+@pytest.mark.parametrize("where", ["discovery", "jwks_uri"])
+def test_a_response_status_of_the_opener_that_is_not_a_number_is_not_shown(where: str) -> None:
+    routes = good_routes()
+    targets = [AS_URL, OIDC_URL] if where == "discovery" else [METADATA["jwks_uri"]]
+    for target in targets:
+        routes[target] = (SECRET_URL_TEXT, b"{}")
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    assert "secret" not in str(info.value)
+    assert "answered an HTTP status that is not a number" in str(info.value)
+    _assert_no_url_anywhere(info.value, "secret")
+
+
+@pytest.mark.parametrize("where", ["discovery", "jwks_uri"])
+def test_an_opener_exception_leaves_no_exception_chain(where: str) -> None:
+    routes = good_routes()
+    targets = [AS_URL, OIDC_URL] if where == "discovery" else [METADATA["jwks_uri"]]
+    for target in targets:
+        routes[target] = RuntimeError(f"{target} {SECRET_URL_TEXT}")
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="RuntimeError") as info:
+        discover(ISSUER, opener=opener)
+    _assert_no_url_anywhere(info.value, "secret", "user:", SECRET_URL_TEXT)

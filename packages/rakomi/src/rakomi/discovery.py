@@ -110,6 +110,11 @@ class _Overloaded(DiscoveryError):
     """Too many requests are still running; discovery stops rather than trying the next URL."""
 
 
+class _FetchRefused(DiscoveryError):
+    """A request was answered, but not with a usable body (status, redirect, size). Only this module raises it,
+    so a :class:`DiscoveryError` an opener passed in raises is never taken for one of ours."""
+
+
 class _ObjectRefused(DiscoveryError):
     """A JSON object was received but cannot be used; discovery stops rather than trying the next URL."""
 
@@ -397,7 +402,7 @@ def _read_bounded(response: Any, shown: str, deadline: float, timeout: float) ->
             return b"".join(chunks)
         size += len(chunk)
         if size > MAX_DOCUMENT_BYTES:
-            raise DiscoveryError(f"{shown} returned more than {MAX_DOCUMENT_BYTES} bytes")
+            raise _FetchRefused(f"{shown} returned more than {MAX_DOCUMENT_BYTES} bytes")
         chunks.append(chunk)
 
 
@@ -407,33 +412,41 @@ def _fetch_body(
     left = _time_left(deadline, timeout)
     request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     request._rakomi_connections = connections  # type: ignore[attr-defined]
+    failure: Optional[DiscoveryError] = None
     try:
         with opener.open(request, timeout=left) as response:
             status = getattr(response, "status", None)
+            if type(status) is not int:
+                raise _FetchRefused(f"{shown} answered an HTTP status that is not a number")
             if status == 404:
                 raise _NotFound(f"{shown} answered HTTP 404")
             if status != 200:
-                raise DiscoveryError(f"{shown} answered HTTP {status}")
+                raise _FetchRefused(f"{shown} answered HTTP {status}")
             if response.geturl() != url:
-                raise DiscoveryError(f"{shown} was answered from another URL; redirects are refused")
+                raise _FetchRefused(f"{shown} was answered from another URL; redirects are refused")
             return _read_bounded(response, shown, deadline, timeout)
     except _Redirected as exc:
-        raise DiscoveryError(f"refused a redirect from {shown} (HTTP {exc.code})") from None
-    except DiscoveryError:
+        redirect = exc.code if type(exc.code) is int else "redirect"
+        failure = _FetchRefused(f"refused a redirect from {shown} (HTTP {redirect})")
+    except (_FetchRefused, _NotFound, _TimedOut):
+        # Raised above, by this module: their text names the request only through ``shown``.
         raise
-    except urllib.error.HTTPError as exc:
-        error = _NotFound if exc.code == 404 else DiscoveryError
-        raise error(f"{shown} answered HTTP {exc.code}") from None
     except Exception as exc:
-        # Any failure of the opener or the read, whatever its class (an opener passed in may raise its own),
-        # becomes a DiscoveryError naming only the exception class: its text and its chain (from None) may
-        # carry the URL, its user information or its host.
+        # Any failure of the opener or the read, whatever its class (an opener passed in may raise its own,
+        # a DiscoveryError included), becomes a DiscoveryError naming only the exception class, or only an
+        # HTTP status that is a number: the exception's text and its attributes may carry the URL, its user
+        # information or its host. The error is raised after this block, so it has no __context__ either.
         # Every request is given the time left as its socket timeout, so a socket timeout means the
         # deadline has (all but) passed: it stops discovery like the deadline itself, never a fall-through.
         if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
             raise _TimedOut(f"discovery timed out after {timeout:g} s") from None
         _time_left(deadline, timeout)
-        raise DiscoveryError(f"could not fetch {shown}: {type(exc).__name__}") from None
+        code = getattr(exc, "code", None) if isinstance(exc, urllib.error.HTTPError) else None
+        if type(code) is int:
+            failure = (_NotFound if code == 404 else _FetchRefused)(f"{shown} answered HTTP {code}")
+        else:
+            failure = _FetchRefused(f"could not fetch {shown}: {type(exc).__name__}")
+    raise failure
 
 
 def _refusal(text: str) -> Optional[str]:

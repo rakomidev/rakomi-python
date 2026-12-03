@@ -241,18 +241,22 @@ class _Connections:
         connect = connection.connect
 
         def connect_unless_aborted() -> None:
-            # Name resolution cannot be interrupted; a connection that completes after the deadline is
-            # closed at once instead of being used.
+            # No connection starts once the deadline has passed. Name resolution cannot be interrupted;
+            # a connection that completes after the deadline is closed at once instead of being used.
+            self._raise_if_aborted(connection)
             connect()
-            with self._lock:
-                aborted = self._aborted
-            if aborted:
-                connection.close()
-                raise OSError("discovery deadline passed")
+            self._raise_if_aborted(connection)
 
         connection.connect = connect_unless_aborted  # type: ignore[method-assign]
         with self._lock:
             self._open.append(connection)
+
+    def _raise_if_aborted(self, connection: http.client.HTTPConnection) -> None:
+        with self._lock:
+            aborted = self._aborted
+        if aborted:
+            connection.close()
+            raise OSError("discovery deadline passed")
 
     def abort(self) -> None:
         with self._lock:
@@ -323,9 +327,13 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
     except BaseException:
         _fetch_slots.release()
         raise
-    worker.join(_time_left(deadline, timeout))
+    try:
+        worker.join(_time_left(deadline, timeout))
+    finally:
+        # Also when the deadline passed between start() and join(), or the wait was interrupted.
+        if worker.is_alive():
+            connections.abort()
     if worker.is_alive():
-        connections.abort()
         raise _TimedOut(f"discovery timed out after {timeout:g} s")
     if "error" in outcome:
         raise outcome["error"]

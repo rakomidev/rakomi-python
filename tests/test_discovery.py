@@ -723,3 +723,54 @@ def test_too_many_running_requests_stop_discovery_instead_of_falling_through(mon
     with pytest.raises(DiscoveryError, match="still running"):
         discover(ISSUER, opener=opener)
     assert requested(opener) == [AS_URL]
+
+
+def test_an_aborted_fetch_opens_no_connection() -> None:
+    from rakomi.discovery import _Connections
+
+    connects: list[str] = []
+
+    class Connection:
+        sock = None
+
+        def connect(self) -> None:
+            connects.append("connect")
+
+        def close(self) -> None:
+            connects.append("close")
+
+    connections = _Connections()
+    connection = Connection()
+    connections.track(connection)  # type: ignore[arg-type]
+    connections.abort()
+    with pytest.raises(OSError, match="deadline"):
+        connection.connect()
+    assert "connect" not in connects
+
+
+def test_connections_are_aborted_when_the_deadline_passes_right_after_the_start(
+    clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from rakomi.discovery import _Connections, _within_deadline
+
+    release = threading.Event()
+    aborted: list[bool] = []
+
+    class Recording(_Connections):
+        def abort(self) -> None:
+            aborted.append(True)
+            release.set()
+            super().abort()
+
+    real_start = threading.Thread.start
+
+    def start_then_pass_the_deadline(self: threading.Thread) -> None:
+        real_start(self)
+        clock.now += 100.0
+
+    monkeypatch.setattr(threading.Thread, "start", start_then_pass_the_deadline)
+    with pytest.raises(DiscoveryError, match="timed out"):
+        _within_deadline(lambda: release.wait(30), Recording(), clock.now + 5.0, 5.0)
+    assert aborted == [True]

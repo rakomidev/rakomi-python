@@ -110,6 +110,11 @@ class _Overloaded(DiscoveryError):
     """Too many requests are still running; discovery stops rather than trying the next URL."""
 
 
+class _FetchRefused(DiscoveryError):
+    """A request was answered, but not with a usable body (status, redirect, size). Only this module raises it,
+    so a :class:`DiscoveryError` an opener passed in raises is never taken for one of ours."""
+
+
 class _ObjectRefused(DiscoveryError):
     """A JSON object was received but cannot be used; discovery stops rather than trying the next URL."""
 
@@ -201,11 +206,16 @@ def _split_url(value: object, what: str, *, issuer: bool) -> tuple[str, str, str
         raise DiscoveryError(f"{what} has no host")
     if ":" in host and not (host.startswith("[") and host.endswith("]")):
         raise DiscoveryError(f"{what} has an invalid host")
+    # Raised after the except block: the parser's exception (which may quote the value) is not kept as
+    # the error's __context__.
+    parts = None
     try:
         parts = urllib.parse.urlsplit(value)
         parts.port
     except ValueError:
-        raise DiscoveryError(f"{what} is not a valid URL") from None
+        parts = None
+    if parts is None:
+        raise DiscoveryError(f"{what} is not a valid URL")
     if not parts.hostname:
         raise DiscoveryError(f"{what} has no host")
     return scheme, authority, host, rest
@@ -314,6 +324,33 @@ def _default_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(_RefuseRedirects(), _HTTPHandler(), _HTTPSHandler())
 
 
+class _Slot:
+    """Who gives back one slot of ``_fetch_slots``: the worker thread once it began its request, otherwise the
+    thread that took the slot. Exactly one of them does, whenever start() is interrupted."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._begun = False
+        self._cancelled = False
+
+    def begin(self) -> bool:
+        """Called first by the worker: True when it now holds the slot, False when it must not run."""
+        with self._lock:
+            if self._cancelled:
+                return False
+            self._begun = True
+            return True
+
+    def cancel(self) -> bool:
+        """True when the slot was given back here (no worker began); False when the worker holds it."""
+        with self._lock:
+            if self._begun:
+                return False
+            self._cancelled = True
+        _fetch_slots.release()
+        return True
+
+
 def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline: float, timeout: float) -> _T:
     """Runs ``work`` (one whole request: name resolution, connect, TLS, headers and body) and gives up when
     the deadline passes, whichever step it is in.
@@ -323,35 +360,42 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
     At most ``_MAX_FETCH_THREADS`` such threads run at once, those discovery gave up on included; over
     that, discovery stops with :class:`DiscoveryError` and no request is made.
     """
+    slot: Optional[_Slot] = None
     if not _fetch_slots.acquire(blocking=False):
         raise _Overloaded(f"more than {_MAX_FETCH_THREADS} discovery requests are still running")
-    outcome: dict[str, Any] = {}
-    released = threading.Lock()
-
-    def release_slot() -> None:
-        # Exactly once: start() can raise after the thread began (an interrupt while it waits for the
-        # thread to signal its start), and then both the thread and the failed start() release.
-        if released.acquire(blocking=False):
-            _fetch_slots.release()
-
-    def run() -> None:
-        try:
-            outcome["value"] = work()
-        except BaseException as exc:  # handed over to the waiting thread
-            outcome["error"] = exc
-        finally:
-            release_slot()
-
-    worker = threading.Thread(target=run, name="rakomi-discovery-fetch", daemon=True)
+    # The try starts right after the acquire, so an interrupt (KeyboardInterrupt, a signal handler raising)
+    # anywhere from here to a running worker cannot leave the slot taken.
+    could_not_start = False
     try:
+        slot = held = _Slot()
+        outcome: dict[str, Any] = {}
+
+        def run() -> None:
+            if not held.begin():
+                return  # start() was interrupted and gave the slot back before this thread ran
+            try:
+                outcome["value"] = work()
+            except BaseException as exc:  # handed over to the waiting thread
+                outcome["error"] = exc
+            finally:
+                _fetch_slots.release()
+
+        worker = threading.Thread(target=run, name="rakomi-discovery-fetch", daemon=True)
         worker.start()
-    except RuntimeError:
-        # No thread could be started: discovery stops, as when too many requests are running.
-        release_slot()
-        raise _Overloaded("could not start a discovery request thread") from None
-    except BaseException:
-        release_slot()
-        raise
+    except BaseException as exc:
+        if slot is None or slot.cancel():
+            # No worker runs: the slot was given back. A RuntimeError means no thread could be started:
+            # discovery stops, as when too many requests are running.
+            if not isinstance(exc, RuntimeError):
+                raise
+            could_not_start = True
+        else:
+            # start() was interrupted after the worker began its request: the worker keeps the slot until
+            # the request ends, and the request is cut short.
+            connections.abort()
+            raise
+    if could_not_start:
+        raise _Overloaded("could not start a discovery request thread")
     try:
         worker.join(_time_left(deadline, timeout))
     finally:
@@ -397,7 +441,7 @@ def _read_bounded(response: Any, shown: str, deadline: float, timeout: float) ->
             return b"".join(chunks)
         size += len(chunk)
         if size > MAX_DOCUMENT_BYTES:
-            raise DiscoveryError(f"{shown} returned more than {MAX_DOCUMENT_BYTES} bytes")
+            raise _FetchRefused(f"{shown} returned more than {MAX_DOCUMENT_BYTES} bytes")
         chunks.append(chunk)
 
 
@@ -407,33 +451,46 @@ def _fetch_body(
     left = _time_left(deadline, timeout)
     request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     request._rakomi_connections = connections  # type: ignore[attr-defined]
+    failure: Optional[DiscoveryError] = None
     try:
         with opener.open(request, timeout=left) as response:
             status = getattr(response, "status", None)
+            if type(status) is not int:
+                raise _FetchRefused(f"{shown} answered an HTTP status that is not a number")
             if status == 404:
                 raise _NotFound(f"{shown} answered HTTP 404")
             if status != 200:
-                raise DiscoveryError(f"{shown} answered HTTP {status}")
+                raise _FetchRefused(f"{shown} answered HTTP {status}")
             if response.geturl() != url:
-                raise DiscoveryError(f"{shown} was answered from another URL; redirects are refused")
+                raise _FetchRefused(f"{shown} was answered from another URL; redirects are refused")
             return _read_bounded(response, shown, deadline, timeout)
     except _Redirected as exc:
-        raise DiscoveryError(f"refused a redirect from {shown} (HTTP {exc.code})") from None
-    except DiscoveryError:
+        redirect = exc.code if type(exc.code) is int else "redirect"
+        failure = _FetchRefused(f"refused a redirect from {shown} (HTTP {redirect})")
+    except (_FetchRefused, _NotFound, _TimedOut):
+        # Raised above, by this module: their text names the request only through ``shown``.
         raise
-    except urllib.error.HTTPError as exc:
-        error = _NotFound if exc.code == 404 else DiscoveryError
-        raise error(f"{shown} answered HTTP {exc.code}") from None
     except Exception as exc:
-        # Any failure of the opener or the read, whatever its class (an opener passed in may raise its own),
-        # becomes a DiscoveryError naming only the exception class: its text and its chain (from None) may
-        # carry the URL, its user information or its host.
+        # Any failure of the opener or the read, whatever its class (an opener passed in may raise its own,
+        # a DiscoveryError included), becomes a DiscoveryError naming only the exception class, or only an
+        # HTTP status that is a number: the exception's text and its attributes may carry the URL, its user
+        # information or its host. The error is raised after this block, so it has no __context__ either.
         # Every request is given the time left as its socket timeout, so a socket timeout means the
         # deadline has (all but) passed: it stops discovery like the deadline itself, never a fall-through.
-        if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
-            raise _TimedOut(f"discovery timed out after {timeout:g} s") from None
-        _time_left(deadline, timeout)
-        raise DiscoveryError(f"could not fetch {shown}: {type(exc).__name__}") from None
+        # Neither is raised here: an exception raised inside this block would keep ``exc`` as its
+        # __context__ (``from None`` only hides it from the traceback text).
+        code = getattr(exc, "code", None) if isinstance(exc, urllib.error.HTTPError) else None
+        if (
+            isinstance(exc, TimeoutError)
+            or isinstance(getattr(exc, "reason", None), TimeoutError)
+            or deadline - _monotonic() <= 0
+        ):
+            failure = _TimedOut(f"discovery timed out after {timeout:g} s")
+        elif type(code) is int:
+            failure = (_NotFound if code == 404 else _FetchRefused)(f"{shown} answered HTTP {code}")
+        else:
+            failure = _FetchRefused(f"could not fetch {shown}: {type(exc).__name__}")
+    raise failure
 
 
 def _refusal(text: str) -> Optional[str]:
@@ -486,27 +543,38 @@ def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: 
     body = _within_deadline(
         lambda: _fetch_body(url, shown, opener, deadline, timeout, connections), connections, deadline, timeout
     )
+    # Every error below is raised outside the except blocks: an exception of the decoder or the parser
+    # holds the document (its bytes or its text) and would otherwise stay reachable as __context__.
+    text: Optional[str] = None
     try:
         text = body.decode("utf-8")
     except UnicodeDecodeError:
-        raise DiscoveryError(f"{shown} did not return valid JSON") from None
+        pass
+    if text is None:
+        raise DiscoveryError(f"{shown} did not return valid JSON")
+    starts_as_object = text.lstrip(" \t\n\r").startswith("{")
     refusal = _refusal(text)
     if refusal is not None:
         # A body that starts as an object was received as one: it counts as read and stops discovery,
         # malformed or not, as in every Rakomi SDK. Any other root moves on like other invalid JSON.
-        if text.lstrip(" \t\n\r").startswith("{"):
+        if starts_as_object:
             raise _ObjectRefused(f"{shown} returned a JSON object {refusal}")
         raise DiscoveryError(f"{shown} did not return valid JSON")
+    document: Any = None
+    failure: Optional[DiscoveryError] = None
     try:
         document = json.loads(text)
     except RecursionError:
         # The parser gave up on nesting depth only. A root object was still received, so the document
         # counts as read, as in every Rakomi SDK whatever its parser's depth limit.
-        if text.lstrip(" \t\n\r").startswith("{"):
-            raise _ObjectRefused(f"{shown} returned a JSON object nested too deep") from None
-        raise DiscoveryError(f"{shown} did not return valid JSON") from None
+        if starts_as_object:
+            failure = _ObjectRefused(f"{shown} returned a JSON object nested too deep")
+        else:
+            failure = DiscoveryError(f"{shown} did not return valid JSON")
     except ValueError:
-        raise DiscoveryError(f"{shown} did not return valid JSON") from None
+        failure = DiscoveryError(f"{shown} did not return valid JSON")
+    if failure is not None:
+        raise failure
     if not isinstance(document, dict):
         raise DiscoveryError(f"{shown} did not return a JSON object")
     return document

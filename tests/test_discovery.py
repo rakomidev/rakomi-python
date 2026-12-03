@@ -827,3 +827,22 @@ def test_non_utf8_object_falls_through_even_when_too_deep_or_holding_an_unpaired
     opener = FakeOpener(routes)
     assert discover(ISSUER, opener=opener).issuer == ISSUER
     assert requested(opener) == [AS_URL, OIDC_URL, METADATA["jwks_uri"]]
+
+
+@pytest.mark.parametrize("lead", ["\u00a0", "\u3000", "\u2003", "\ufeff", "\x0b", "\x0c"])
+def test_object_after_non_json_whitespace_is_not_an_object_start(lead: str) -> None:
+    # Only JSON whitespace (space, tab, newline, carriage return) may come before the "{" of an object.
+    routes = good_routes()
+    routes[AS_URL] = (200, (lead + '{"a":' + "[" * 600).encode())
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, OIDC_URL, METADATA["jwks_uri"]]
+
+
+def test_object_after_json_whitespace_is_an_object_start() -> None:
+    routes = good_routes()
+    routes[AS_URL] = (200, (' \t\r\n{"a":' + "[" * 600).encode())
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="nested too deep"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]

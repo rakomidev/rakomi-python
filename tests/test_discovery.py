@@ -976,7 +976,59 @@ def test_the_slot_is_released_when_the_opener_raises(monkeypatch: pytest.MonkeyP
     routes[AS_URL] = urllib.error.URLError("down")
     routes[OIDC_URL] = RuntimeError("opener bug")
     opener = FakeOpener(routes)
-    with pytest.raises(RuntimeError, match="opener bug"):
+    with pytest.raises(DiscoveryError, match="RuntimeError"):
         discover(ISSUER, opener=opener)
     assert requested(opener) == [AS_URL, OIDC_URL]
     assert slots._value == 1  # type: ignore[attr-defined]
+
+
+SECRET_URL_TEXT = "https://user:secret@issuer.example/.well-known/x"
+
+
+@pytest.mark.parametrize("exc", [RuntimeError(SECRET_URL_TEXT), KeyError(SECRET_URL_TEXT), Exception(SECRET_URL_TEXT)])
+def test_any_opener_exception_on_a_discovery_url_falls_through_without_its_text_or_chain(exc: Exception) -> None:
+    routes = good_routes()
+    routes[AS_URL] = exc
+    routes[OIDC_URL] = exc
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL, OIDC_URL]
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__ is True
+    assert "secret" not in str(info.value) and SECRET_URL_TEXT not in str(info.value)
+    assert type(exc).__name__ in str(info.value)
+
+    routes = good_routes()
+    routes[AS_URL] = exc
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, OIDC_URL, METADATA["jwks_uri"]]
+
+
+def test_any_opener_exception_on_jwks_uri_stops_without_its_text_or_chain() -> None:
+    routes = good_routes()
+    routes[METADATA["jwks_uri"]] = RuntimeError(f"failed {METADATA['jwks_uri']} {SECRET_URL_TEXT}")
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL, OIDC_URL, METADATA["jwks_uri"]]
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__ is True
+    message = str(info.value)
+    assert METADATA["jwks_uri"] not in message and "secret" not in message
+    assert message == "could not fetch jwks_uri: RuntimeError"
+
+
+def test_an_opener_exception_after_the_deadline_is_the_timeout_error(clock: FakeClock) -> None:
+    class LateFailure(FakeOpener):
+        def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
+            self.requests.append((request, timeout))
+            clock.now += 100.0
+            raise RuntimeError(request.full_url)
+
+    opener = LateFailure(good_routes())
+    with pytest.raises(DiscoveryError, match="timed out") as info:
+        discover(ISSUER, opener=opener, timeout=5.0)
+    assert requested(opener) == [AS_URL]
+    assert ISSUER not in str(info.value)

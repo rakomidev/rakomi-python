@@ -424,7 +424,10 @@ def _fetch_body(
     except urllib.error.HTTPError as exc:
         error = _NotFound if exc.code == 404 else DiscoveryError
         raise error(f"{shown} answered HTTP {exc.code}") from None
-    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+    except Exception as exc:
+        # Any failure of the opener or the read, whatever its class (an opener passed in may raise its own),
+        # becomes a DiscoveryError naming only the exception class: its text and its chain (from None) may
+        # carry the URL, its user information or its host.
         # Every request is given the time left as its socket timeout, so a socket timeout means the
         # deadline has (all but) passed: it stops discovery like the deadline itself, never a fall-through.
         if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):

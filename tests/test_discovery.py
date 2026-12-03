@@ -663,3 +663,63 @@ def test_messages_escape_control_format_and_separator_characters(char: str, esca
     message = str(info.value)
     assert char not in message
     assert f'"a{escaped}_endpoint"' in message
+
+
+def test_request_threads_are_bounded_and_held_until_their_request_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    monkeypatch.setattr(discovery_module, "_fetch_slots", threading.BoundedSemaphore(1))
+    release = threading.Event()
+    ended = threading.Event()
+
+    class Hanging(FakeOpener):
+        def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
+            self.requests.append((request, timeout))
+            release.wait(30)
+            ended.set()
+            raise TimeoutError("released")
+
+    hanging = Hanging(good_routes())
+    try:
+        with pytest.raises(DiscoveryError, match="timed out"):
+            discover(ISSUER, opener=hanging, timeout=0.2)
+
+        # The abandoned request still holds the only slot: discovery stops, nothing is requested.
+        opener = FakeOpener(good_routes())
+        with pytest.raises(DiscoveryError, match="still running"):
+            discover(ISSUER, opener=opener)
+        assert requested(opener) == []
+    finally:
+        release.set()
+    assert ended.wait(10)
+    for _ in range(100):
+        opener = FakeOpener(good_routes())
+        try:
+            assert discover(ISSUER, opener=opener).issuer == ISSUER
+            break
+        except DiscoveryError:  # the worker has not released its slot yet
+            ended.wait(0.05)
+    else:
+        pytest.fail("the slot was never released")
+
+
+def test_too_many_running_requests_stop_discovery_instead_of_falling_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    class OneSlot:
+        def __init__(self) -> None:
+            self.free = True
+
+        def acquire(self, blocking: bool = True) -> bool:
+            assert not blocking
+            free, self.free = self.free, False
+            return free
+
+        def release(self) -> None:
+            pass  # the slot stays taken, as if another request were still running
+
+    monkeypatch.setattr(discovery_module, "_fetch_slots", OneSlot())
+    routes = good_routes()
+    routes[AS_URL] = (500, b"{}")
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="still running"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]

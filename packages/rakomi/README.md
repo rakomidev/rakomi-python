@@ -57,6 +57,12 @@ they are tried.
 - The whole call has one deadline (10 seconds by default, the `timeout` argument) and each
   document is limited to 1 MiB.
 
+Each request runs in a thread that `discover` waits for at most the time left. When the deadline
+passes, the default opener's connections are shut down and the thread ends. An `opener` you pass
+that does not build on urllib's HTTP handlers is not shut down: its thread and socket stay until
+the server ends the request. At most 64 request threads run at once, those `discover` gave up on
+included; over that, `discover` raises `DiscoveryError` without making a request.
+
 Any refusal raises `DiscoveryError`. `discover` does not verify tokens.
 
 ## Security

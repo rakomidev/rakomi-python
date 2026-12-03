@@ -67,6 +67,12 @@ LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
 """The only hosts plain ``http`` is accepted for, and only when the issuer is on one of them."""
 
 _MESSAGE_LIMIT = 80
+
+_MAX_FETCH_THREADS = 64
+# Requests run in threads (see _within_deadline); a thread holds one slot until its request ends, also
+# when discovery stopped waiting for it, so requests a server keeps hanging cannot pile up threads and
+# sockets without bound.
+_fetch_slots = threading.BoundedSemaphore(_MAX_FETCH_THREADS)
 _READ_CHUNK = 64 * 1024
 _DIGITS = frozenset("0123456789")
 
@@ -86,6 +92,10 @@ class _NotFound(DiscoveryError):
 
 class _TimedOut(DiscoveryError):
     """The deadline of the discovery call passed."""
+
+
+class _Overloaded(DiscoveryError):
+    """Too many requests are still running; discovery stops rather than trying the next URL."""
 
 
 class _ObjectRefused(DiscoveryError):
@@ -292,7 +302,11 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
 
     A socket timeout bounds one operation only, and name resolution has none, so the request runs in a
     daemon thread that is waited for at most the time left; on expiry its connections are shut down.
+    At most ``_MAX_FETCH_THREADS`` such threads run at once, those discovery gave up on included; over
+    that, discovery stops with :class:`DiscoveryError` and no request is made.
     """
+    if not _fetch_slots.acquire(blocking=False):
+        raise _Overloaded(f"more than {_MAX_FETCH_THREADS} discovery requests are still running")
     outcome: dict[str, Any] = {}
 
     def run() -> None:
@@ -300,9 +314,15 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
             outcome["value"] = work()
         except BaseException as exc:  # handed over to the waiting thread
             outcome["error"] = exc
+        finally:
+            _fetch_slots.release()
 
     worker = threading.Thread(target=run, name="rakomi-discovery-fetch", daemon=True)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:
+        _fetch_slots.release()
+        raise
     worker.join(_time_left(deadline, timeout))
     if worker.is_alive():
         connections.abort()
@@ -476,7 +496,11 @@ def discover(
     each request included: name resolution, connecting, TLS, the response headers and the body.
 
     ``opener`` replaces the default :mod:`urllib.request` opener (for a proxy or tests); it should
-    refuse redirects as the default one does. A response answered from another URL is refused.
+    refuse redirects as the default one does. A response answered from another URL is refused. Each
+    request runs in a thread; when the deadline passes, the default opener's connections are shut down,
+    but a thread blocked in an opener that does not use urllib's HTTP handlers keeps running (and keeps
+    its socket) until the server ends the request. At most 64 request threads run at once; over that,
+    discovery stops with :class:`DiscoveryError`.
 
     Raises :class:`DiscoveryError` on any refusal.
     """
@@ -496,7 +520,7 @@ def discover(
     for url, required in ((as_url, REQUIRED_AUTHORIZATION_SERVER_METADATA), (oidc_url, REQUIRED_METADATA)):
         try:
             metadata = _fetch_json(url, _shown(url), opener, deadline, timeout)
-        except (_TimedOut, _ObjectRefused):
+        except (_TimedOut, _Overloaded, _ObjectRefused):
             raise
         except _NotFound:
             continue

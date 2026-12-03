@@ -326,6 +326,13 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
     if not _fetch_slots.acquire(blocking=False):
         raise _Overloaded(f"more than {_MAX_FETCH_THREADS} discovery requests are still running")
     outcome: dict[str, Any] = {}
+    released = threading.Lock()
+
+    def release_slot() -> None:
+        # Exactly once: start() can raise after the thread began (an interrupt while it waits for the
+        # thread to signal its start), and then both the thread and the failed start() release.
+        if released.acquire(blocking=False):
+            _fetch_slots.release()
 
     def run() -> None:
         try:
@@ -333,13 +340,17 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
         except BaseException as exc:  # handed over to the waiting thread
             outcome["error"] = exc
         finally:
-            _fetch_slots.release()
+            release_slot()
 
     worker = threading.Thread(target=run, name="rakomi-discovery-fetch", daemon=True)
     try:
         worker.start()
+    except RuntimeError:
+        # No thread could be started: discovery stops, as when too many requests are running.
+        release_slot()
+        raise _Overloaded("could not start a discovery request thread") from None
     except BaseException:
-        _fetch_slots.release()
+        release_slot()
         raise
     try:
         worker.join(_time_left(deadline, timeout))

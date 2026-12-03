@@ -885,3 +885,46 @@ def test_a_string_of_almost_1_mib_is_scanned_in_constant_memory(unit: str) -> No
     opener = FakeOpener(routes)
     assert discover(ISSUER, opener=opener).issuer == ISSUER
     assert requested(opener) == [AS_URL, METADATA["jwks_uri"]]
+
+
+def test_a_thread_that_cannot_start_releases_its_slot_and_stops_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    slots = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
+
+    def cannot_start(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", cannot_start)
+    opener = FakeOpener(good_routes())
+    with pytest.raises(DiscoveryError, match="could not start"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == []
+    assert slots._value == 2  # type: ignore[attr-defined]
+
+
+def test_a_start_interrupted_after_the_thread_began_releases_its_slot_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from rakomi.discovery import _Connections, _within_deadline
+
+    slots = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
+    real_start = threading.Thread.start
+    started: list[threading.Thread] = []
+
+    def start_then_interrupt(self: threading.Thread) -> None:
+        real_start(self)
+        started.append(self)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(threading.Thread, "start", start_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _within_deadline(lambda: None, _Connections(), discovery_module._monotonic() + 5.0, 5.0)
+    started[0].join(5)
+    assert not started[0].is_alive()
+    # A second release would have raised ValueError on the bounded semaphore or left it above its bound.
+    assert slots._value == 2  # type: ignore[attr-defined]
+    assert slots.acquire(blocking=False) and slots.acquire(blocking=False)
+    assert not slots.acquire(blocking=False)

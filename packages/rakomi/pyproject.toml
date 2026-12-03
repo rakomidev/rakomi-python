@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "rakomi"
 version = "0.1.1"
-description = "OpenID Connect discovery client for Rakomi issuers"
+description = "Authorization server metadata discovery (RFC 8414, OpenID Connect) for Rakomi issuers"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

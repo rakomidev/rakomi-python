@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Rakomi SDK for Python. It currently provides OpenID Connect discovery of a Rakomi issuer."""
+"""Rakomi SDK for Python. It currently provides RFC 8414 and OpenID Connect discovery of a Rakomi issuer."""
 
 from rakomi import Discovery, DiscoveryError, discover
 

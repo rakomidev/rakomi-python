@@ -604,3 +604,22 @@ def test_list_member_name_is_quoted_in_messages() -> None:
     opener = FakeOpener(as_routes(dict(AS_METADATA, scopes_supported="openid")))
     with pytest.raises(DiscoveryError, match='"scopes_supported" must be a list of strings'):
         discover(ISSUER, opener=opener)
+
+
+@pytest.mark.parametrize("body", [b'{"a":' * 100_000 + b"1" + b"}" * 100_000, b' \n{"a":' + b"[" * 100_000])
+def test_object_nested_too_deep_stops_discovery(body: bytes) -> None:
+    routes = good_routes()
+    routes[AS_URL] = (200, body)
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="nested too deep"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]
+
+
+def test_object_with_a_nul_key_is_read() -> None:
+    opener = FakeOpener(as_routes(dict(AS_METADATA, **{"\u0000": 1, "a\u0000b": "x"})))
+    assert discover(ISSUER, opener=opener).metadata["\u0000"] == 1
+    opener = FakeOpener(as_routes(dict(AS_METADATA, issuer="https://other.example", **{"\u0000": 1})))
+    with pytest.raises(DiscoveryError, match="issuer"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]

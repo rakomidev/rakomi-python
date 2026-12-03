@@ -18,6 +18,9 @@ Security: fixes from the review of 0.2.0's discovery.
   metadata document, which 0.2.0 already said it no longer did.
 - A member name read from a metadata document appears in an error message quoted, escaped and cut
   after 80 characters, as the issuer does.
+- A metadata document whose root is a JSON object nested too deep to parse stops discovery instead
+  of moving on to the next URL: an object was received, as in every Rakomi SDK. Other invalid JSON,
+  a too-deep array included, still moves on.
 
 ## 0.2.0
 

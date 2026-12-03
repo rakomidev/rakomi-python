@@ -87,6 +87,10 @@ class _TimedOut(DiscoveryError):
     """The deadline of the discovery call passed."""
 
 
+class _ObjectRefused(DiscoveryError):
+    """A JSON object was received but cannot be used; discovery stops rather than trying the next URL."""
+
+
 class Opener(Protocol):
     """Anything with the ``open`` method of :class:`urllib.request.OpenerDirector`."""
 
@@ -365,8 +369,15 @@ def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: 
         lambda: _fetch_body(url, shown, opener, deadline, timeout, connections), connections, deadline, timeout
     )
     try:
-        document = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError):
+        text = body.decode("utf-8")
+        document = json.loads(text)
+    except RecursionError:
+        # The parser gave up on nesting depth only. A root object was still received, so the document
+        # counts as read, as in every Rakomi SDK whatever its parser's depth limit.
+        if text.lstrip(" \t\n\r").startswith("{"):
+            raise _ObjectRefused(f"{shown} returned a JSON object nested too deep") from None
+        raise DiscoveryError(f"{shown} did not return valid JSON") from None
+    except (UnicodeDecodeError, ValueError):
         raise DiscoveryError(f"{shown} did not return valid JSON") from None
     if not isinstance(document, dict):
         raise DiscoveryError(f"{shown} did not return a JSON object")
@@ -436,7 +447,7 @@ def discover(
     The metadata is read from the first of :func:`discovery_urls` that answers HTTP 200 with a JSON
     object: a URL that cannot be fetched or read (an error status, a redirect, more than
     :data:`MAX_DOCUMENT_BYTES`, invalid JSON, a value that is not an object) moves on to the next
-    one. A JSON object that is read must pass every check, or discovery stops without trying the
+    one. A JSON object that is read (one nested too deep to parse included) must pass every check, or discovery stops without trying the
     next URL: its ``issuer`` must be exactly ``issuer``; RFC 8414 metadata must carry the fields in
     :data:`REQUIRED_AUTHORIZATION_SERVER_METADATA`, an OpenID Connect document those in
     :data:`REQUIRED_METADATA`; ``jwks_uri`` and every ``*_endpoint`` member must be an ``https`` URL
@@ -467,7 +478,7 @@ def discover(
     for url, required in ((as_url, REQUIRED_AUTHORIZATION_SERVER_METADATA), (oidc_url, REQUIRED_METADATA)):
         try:
             metadata = _fetch_json(url, _shown(url), opener, deadline, timeout)
-        except _TimedOut:
+        except (_TimedOut, _ObjectRefused):
             raise
         except _NotFound:
             continue

@@ -387,6 +387,10 @@ def test_default_opener_refuses_a_redirect_without_showing_its_target() -> None:
     "http://localhost.:3001",
     "http://localhost.example.com",
     "http://127.0.0.2",
+    "http://127.0.0.1.evil.com",
+    "http://127.0.0.1.evil.com:3001/t/x",
+    "http://[::ffff:127.0.0.1]",
+    "http://[::ffff:127.0.0.1]:3001",
     "http://[0:0:0:0:0:0:0:1]:3001",
     "http://::1",
     "http://::1:3001/t/x",
@@ -426,7 +430,8 @@ def test_accepts_plain_http_on_a_loopback_issuer(base: str) -> None:
     assert discover(issuer, opener=opener).issuer == issuer
 
 
-@pytest.mark.parametrize("url", ["http://issuer.example/x", "http://localhost.:3001/x", "http://127.0.0.2/x"])
+@pytest.mark.parametrize("url", ["http://issuer.example/x", "http://localhost.:3001/x", "http://127.0.0.2/x",
+                                 "http://127.0.0.1.evil.com/x", "http://[::ffff:127.0.0.1]:3001/x"])
 def test_loopback_issuer_refuses_http_endpoint_on_another_host(url: str) -> None:
     base = "http://localhost:3001"
     as_url = f"{base}/.well-known/oauth-authorization-server"

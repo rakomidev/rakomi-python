@@ -522,3 +522,26 @@ def test_body_cap_holds_while_reading_without_a_length() -> None:
     with pytest.raises(DiscoveryError, match="more than"):
         discover(ISSUER, opener=EndlessOpener({}))
     assert sum(reads) <= 2 * (MAX_DOCUMENT_BYTES + 1)
+
+
+def test_deadline_bounds_an_opener_that_never_answers() -> None:
+    import threading
+    import time
+
+    release = threading.Event()
+
+    class Hanging(FakeOpener):
+        def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
+            self.requests.append((request, timeout))
+            release.wait(30)
+            raise TimeoutError("released")
+
+    opener = Hanging(good_routes())
+    started = time.monotonic()
+    try:
+        with pytest.raises(DiscoveryError, match="timed out"):
+            discover(ISSUER, opener=opener, timeout=0.5)
+    finally:
+        release.set()
+    assert time.monotonic() - started < 1.5
+    assert requested(opener) == [AS_URL]

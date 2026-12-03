@@ -3,6 +3,15 @@
 Every distribution of this repository (`rakomi`, `rakomi-sdk`, `rakomi-cli`, `rakomi-mcp`) shares
 one version.
 
+## 0.2.1
+
+Security: fixes from the review of 0.2.0's discovery.
+
+- The `timeout` deadline now bounds every step of each request: name resolution, connecting, TLS
+  and the response headers as well as the body. Before, those steps were bounded only by a socket
+  timeout per read, so a server sending its headers slowly could hold `discover` far past the
+  deadline. A caller's `opener` is bounded the same way.
+
 ## 0.2.0
 
 Security: discovery checks every metadata document the same way, and the URLs in it more strictly.

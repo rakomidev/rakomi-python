@@ -6,12 +6,14 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional, Protocol
+from typing import Any, Callable, Mapping, Optional, Protocol, TypeVar
 
 __all__ = [
     "Discovery",
@@ -69,6 +71,8 @@ _DIGITS = frozenset("0123456789")
 
 # The clock the deadline is measured with; tests replace it.
 _monotonic = time.monotonic
+
+_T = TypeVar("_T")
 
 
 class DiscoveryError(Exception):
@@ -187,8 +191,97 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
         raise DiscoveryError(f"refused a redirect from {_shown(req.full_url)} (HTTP {code})")
 
 
+class _Connections:
+    """The connections one fetch opens, so the caller can close them when the deadline passes."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._open: list[http.client.HTTPConnection] = []
+        self._aborted = False
+
+    def track(self, connection: http.client.HTTPConnection) -> None:
+        connect = connection.connect
+
+        def connect_unless_aborted() -> None:
+            # Name resolution cannot be interrupted; a connection that completes after the deadline is
+            # closed at once instead of being used.
+            connect()
+            with self._lock:
+                aborted = self._aborted
+            if aborted:
+                connection.close()
+                raise OSError("discovery deadline passed")
+
+        connection.connect = connect_unless_aborted  # type: ignore[method-assign]
+        with self._lock:
+            self._open.append(connection)
+
+    def abort(self) -> None:
+        with self._lock:
+            self._aborted = True
+            connections = list(self._open)
+        for connection in connections:
+            sock = connection.sock
+            if sock is not None:
+                try:
+                    # shutdown wakes a thread blocked on this socket; close alone may not.
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            connection.close()
+
+
+class _TrackConnections:
+    """Mixin for urllib's HTTP(S) handlers: every connection opened for a request is recorded."""
+
+    def do_open(self, http_class: Any, req: urllib.request.Request, **kwargs: Any) -> Any:
+        connections = getattr(req, "_rakomi_connections", None)
+
+        def make(*args: Any, **kw: Any) -> Any:
+            connection = http_class(*args, **kw)
+            if connections is not None:
+                connections.track(connection)
+            return connection
+
+        return super().do_open(make, req, **kwargs)  # type: ignore[misc]
+
+
+class _HTTPHandler(_TrackConnections, urllib.request.HTTPHandler):
+    pass
+
+
+class _HTTPSHandler(_TrackConnections, urllib.request.HTTPSHandler):
+    pass
+
+
 def _default_opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(_RefuseRedirects())
+    return urllib.request.build_opener(_RefuseRedirects(), _HTTPHandler(), _HTTPSHandler())
+
+
+def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline: float, timeout: float) -> _T:
+    """Runs ``work`` (one whole request: name resolution, connect, TLS, headers and body) and gives up when
+    the deadline passes, whichever step it is in.
+
+    A socket timeout bounds one operation only, and name resolution has none, so the request runs in a
+    daemon thread that is waited for at most the time left; on expiry its connections are shut down.
+    """
+    outcome: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            outcome["value"] = work()
+        except BaseException as exc:  # handed over to the waiting thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=run, name="rakomi-discovery-fetch", daemon=True)
+    worker.start()
+    worker.join(_time_left(deadline, timeout))
+    if worker.is_alive():
+        connections.abort()
+        raise _TimedOut(f"discovery timed out after {timeout:g} s")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]  # type: ignore[no-any-return]
 
 
 def _time_left(deadline: float, timeout: float) -> float:
@@ -227,9 +320,10 @@ def _read_bounded(response: Any, url: str, deadline: float, timeout: float) -> b
         chunks.append(chunk)
 
 
-def _fetch_json(url: str, opener: Opener, deadline: float, timeout: float) -> dict[str, Any]:
+def _fetch_body(url: str, opener: Opener, deadline: float, timeout: float, connections: _Connections) -> bytes:
     left = _time_left(deadline, timeout)
     request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    request._rakomi_connections = connections  # type: ignore[attr-defined]
     try:
         with opener.open(request, timeout=left) as response:
             status = getattr(response, "status", None)
@@ -239,7 +333,7 @@ def _fetch_json(url: str, opener: Opener, deadline: float, timeout: float) -> di
                 raise DiscoveryError(f"{_shown(url)} answered HTTP {status}")
             if response.geturl() != url:
                 raise DiscoveryError(f"{_shown(url)} was answered from another URL; redirects are refused")
-            body = _read_bounded(response, url, deadline, timeout)
+            return _read_bounded(response, url, deadline, timeout)
     except DiscoveryError:
         raise
     except urllib.error.HTTPError as exc:
@@ -248,6 +342,13 @@ def _fetch_json(url: str, opener: Opener, deadline: float, timeout: float) -> di
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
         _time_left(deadline, timeout)
         raise DiscoveryError(f"could not fetch {_shown(url)}: {type(exc).__name__}") from None
+
+
+def _fetch_json(url: str, opener: Opener, deadline: float, timeout: float) -> dict[str, Any]:
+    connections = _Connections()
+    body = _within_deadline(
+        lambda: _fetch_body(url, opener, deadline, timeout, connections), connections, deadline, timeout
+    )
     try:
         document = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -325,7 +426,8 @@ def discover(
     without user information (``http`` only on a loopback host, when the issuer is on one too); the
     fields in :data:`STRING_LIST_FIELDS` must be lists of strings.
 
-    ``timeout`` is the deadline in seconds of the whole call, all requests together.
+    ``timeout`` is the deadline in seconds of the whole call, all requests together, every step of
+    each request included: name resolution, connecting, TLS, the response headers and the body.
 
     ``opener`` replaces the default :mod:`urllib.request` opener (for a proxy or tests); it should
     refuse redirects as the default one does. A response answered from another URL is refused.

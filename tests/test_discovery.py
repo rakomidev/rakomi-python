@@ -586,3 +586,21 @@ def test_redirected_jwks_message_names_the_field_only() -> None:
     with pytest.raises(DiscoveryError) as info:
         _RefuseRedirects().redirect_request(request, None, 302, "Found", {}, "https://evil.example/")
     assert "keys.example" not in str(info.value)
+
+
+def test_member_names_from_the_document_are_escaped_and_cut_in_messages() -> None:
+    name = "x\n\x1b[31m" + "a" * 200 + "_endpoint"
+    opener = FakeOpener(as_routes(dict(AS_METADATA, **{name: "http://issuer.example/x"})))
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    message = str(info.value)
+    assert "\n" not in message and "\x1b" not in message
+    assert json.dumps(name[:80], ensure_ascii=False)[:-1] + "…\"" in message
+    assert "a" * 81 not in message
+    assert requested(opener) == [AS_URL]
+
+
+def test_list_member_name_is_quoted_in_messages() -> None:
+    opener = FakeOpener(as_routes(dict(AS_METADATA, scopes_supported="openid")))
+    with pytest.raises(DiscoveryError, match='"scopes_supported" must be a list of strings'):
+        discover(ISSUER, opener=opener)

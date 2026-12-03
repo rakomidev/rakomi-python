@@ -110,7 +110,9 @@ class Discovery:
 
 
 def _shown(value: str) -> str:
-    """``value`` as it may appear in an error message: no user information, at most 80 characters, quoted."""
+    """``value`` as it may appear in an error message: no user information, at most 80 characters, quoted.
+
+    Used for every value and member name taken from the caller or a fetched document."""
     scheme_end = value.find("://")
     if scheme_end != -1:
         start = scheme_end + 3
@@ -122,10 +124,6 @@ def _shown(value: str) -> str:
     if len(value) > _MESSAGE_LIMIT:
         value = value[:_MESSAGE_LIMIT] + "…"
     return json.dumps(value, ensure_ascii=False)
-
-
-def _field(name: str) -> str:
-    return name if len(name) <= _MESSAGE_LIMIT else name[:_MESSAGE_LIMIT] + "…"
 
 
 def _split_url(value: object, what: str, *, issuer: bool) -> tuple[str, str, str, str]:
@@ -390,10 +388,10 @@ def _validate_metadata(
         raise DiscoveryError(f"provider metadata is missing: {', '.join(missing)}")
     for name, value in metadata.items():
         if name == "jwks_uri" or name.endswith("_endpoint"):
-            _check_document_url(value, _field(name), issuer_loopback)
+            _check_document_url(value, _shown(name), issuer_loopback)
         elif name in STRING_LIST_FIELDS:
             if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-                raise DiscoveryError(f"{name} must be a list of strings")
+                raise DiscoveryError(f"{_shown(name)} must be a list of strings")
 
 
 def _validate_jwks(jwks: dict[str, Any]) -> None:

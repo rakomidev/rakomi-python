@@ -16,6 +16,8 @@ Security: fixes from the review of 0.2.0's discovery.
 - Breaking: every key in the JWKS must carry a string `kty`, as in the other Rakomi SDKs.
 - An error while fetching the JWKS names the field `jwks_uri` only; it showed the URL read from the
   metadata document, which 0.2.0 already said it no longer did.
+- A member name read from a metadata document appears in an error message quoted, escaped and cut
+  after 80 characters, as the issuer does.
 
 ## 0.2.0
 

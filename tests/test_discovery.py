@@ -1408,3 +1408,45 @@ def test_an_unreadable_last_document_after_the_deadline_is_the_timeout_error(
         discover(ISSUER, opener=opener, timeout=5.0)
     assert requested(opener) == [AS_URL, OIDC_URL]
     assert info.value.__context__ is None
+
+
+@pytest.mark.parametrize("body", [b"[1]", b"not json"], ids=["array", "json"])
+def test_an_unreadable_jwks_after_the_deadline_is_the_timeout_error(
+    clock: FakeClock, monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    # The deadline passes after the JWKS body was read, while it is checked.
+    real_refusal = discovery_module._refusal
+
+    def slow_refusal(text: str) -> Any:
+        if text == body.decode():
+            clock.now += 100.0
+        return real_refusal(text)
+
+    monkeypatch.setattr(discovery_module, "_refusal", slow_refusal)
+    routes = good_routes()
+    routes[METADATA["jwks_uri"]] = (200, body)
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="timed out") as info:
+        discover(ISSUER, opener=opener, timeout=5.0)
+    assert requested(opener)[-1] == METADATA["jwks_uri"]
+    assert info.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "route",
+    [(404, b"{}"), (503, b"{}"), (200, b"x" * (MAX_DOCUMENT_BYTES + 1)), RuntimeError("down")],
+    ids=["404", "503", "oversize", "opener-error"],
+)
+def test_a_jwks_request_failing_after_the_deadline_is_the_timeout_error(clock: FakeClock, route: object) -> None:
+    routes = good_routes()
+    routes[METADATA["jwks_uri"]] = route
+
+    class LateJwks(FakeOpener):
+        def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
+            if request.full_url == METADATA["jwks_uri"]:
+                clock.now += 100.0
+            return super().open(request, data, timeout)
+
+    with pytest.raises(DiscoveryError, match="timed out") as info:
+        discover(ISSUER, opener=LateJwks(routes), timeout=5.0)
+    assert info.value.__context__ is None

@@ -715,6 +715,19 @@ def discover(
         break
     else:
         raise last_error or DiscoveryError(f"no discovery document found for {_shown(issuer)}")
-    jwks = _fetch_json(metadata["jwks_uri"], "jwks_uri", opener, deadline, timeout)
+    jwks: Optional[dict[str, Any]] = None
+    failure: Optional[DiscoveryError] = None
+    try:
+        jwks = _fetch_json(metadata["jwks_uri"], "jwks_uri", opener, deadline, timeout)
+    except (_TimedOut, _Overloaded, _ObjectRefused):
+        raise
+    except DiscoveryError as exc:
+        failure = exc
+    if failure is not None:
+        # A JWKS that could not be read after the deadline passed (while its body was checked, say) is the
+        # timeout, as for the discovery URLs. Checked here, outside the except blocks: no __context__.
+        _time_left(deadline, timeout)
+        raise failure
+    assert jwks is not None
     _validate_jwks(jwks)
     return Discovery(metadata=metadata, jwks=jwks)

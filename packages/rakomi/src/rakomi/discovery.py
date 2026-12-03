@@ -360,18 +360,19 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
     At most ``_MAX_FETCH_THREADS`` such threads run at once, those discovery gave up on included; over
     that, discovery stops with :class:`DiscoveryError` and no request is made.
     """
-    slot: Optional[_Slot] = None
+    # The slot's owner exists before the slot is taken, so no interrupt (KeyboardInterrupt, a signal handler
+    # raising) can land between taking the slot and having something that gives it back.
+    slot = _Slot()
     if not _fetch_slots.acquire(blocking=False):
         raise _Overloaded(f"more than {_MAX_FETCH_THREADS} discovery requests are still running")
-    # The try starts right after the acquire, so an interrupt (KeyboardInterrupt, a signal handler raising)
-    # anywhere from here to a running worker cannot leave the slot taken.
+    # The try starts right after the acquire, so an interrupt anywhere from here to a running worker cannot
+    # leave the slot taken.
     could_not_start = False
     try:
-        slot = held = _Slot()
         outcome: dict[str, Any] = {}
 
         def run() -> None:
-            if not held.begin():
+            if not slot.begin():
                 return  # start() was interrupted and gave the slot back before this thread ran
             try:
                 outcome["value"] = work()
@@ -383,7 +384,7 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
         worker = threading.Thread(target=run, name="rakomi-discovery-fetch", daemon=True)
         worker.start()
     except BaseException as exc:
-        if slot is None or slot.cancel():
+        if slot.cancel():
             # No worker runs: the slot was given back. A RuntimeError means no thread could be started:
             # discovery stops, as when too many requests are running.
             if not isinstance(exc, RuntimeError):
@@ -445,6 +446,12 @@ def _read_bounded(response: Any, shown: str, deadline: float, timeout: float) ->
         chunks.append(chunk)
 
 
+def _http_status(value: object) -> Optional[int]:
+    """``value`` when it is an HTTP status code (an int from 100 to 999), ``None`` otherwise. Only such a code
+    is shown: an int of more than 4300 digits cannot even be turned into text (ValueError)."""
+    return value if type(value) is int and 100 <= value <= 999 else None
+
+
 def _fetch_body(
     url: str, shown: str, opener: Opener, deadline: float, timeout: float, connections: _Connections
 ) -> bytes:
@@ -454,9 +461,12 @@ def _fetch_body(
     failure: Optional[DiscoveryError] = None
     try:
         with opener.open(request, timeout=left) as response:
-            status = getattr(response, "status", None)
-            if type(status) is not int:
-                raise _FetchRefused(f"{shown} answered an HTTP status that is not a number")
+            # An answer that comes after the deadline is the timeout, whatever its status: a deadline never
+            # moves on to the next URL.
+            _time_left(deadline, timeout)
+            status = _http_status(getattr(response, "status", None))
+            if status is None:
+                raise _FetchRefused(f"{shown} answered an HTTP status that is not a number from 100 to 999")
             if status == 404:
                 raise _NotFound(f"{shown} answered HTTP 404")
             if status != 200:
@@ -465,28 +475,34 @@ def _fetch_body(
                 raise _FetchRefused(f"{shown} was answered from another URL; redirects are refused")
             return _read_bounded(response, shown, deadline, timeout)
     except _Redirected as exc:
-        redirect = exc.code if type(exc.code) is int else "redirect"
-        failure = _FetchRefused(f"refused a redirect from {shown} (HTTP {redirect})")
+        redirect = _http_status(exc.code) or "redirect"
+        if deadline - _monotonic() <= 0:
+            failure = _TimedOut(f"discovery timed out after {timeout:g} s")  # a deadline never moves on
+        else:
+            failure = _FetchRefused(f"refused a redirect from {shown} (HTTP {redirect})")
     except (_FetchRefused, _NotFound, _TimedOut):
         # Raised above, by this module: their text names the request only through ``shown``.
         raise
-    except Exception as exc:
+    except (KeyboardInterrupt, SystemExit, GeneratorExit):
+        # Requests to stop the program or a generator are not failures of the request: they go on as they are.
+        raise
+    except BaseException as exc:
         # Any failure of the opener or the read, whatever its class (an opener passed in may raise its own,
-        # a DiscoveryError included), becomes a DiscoveryError naming only the exception class, or only an
+        # a DiscoveryError included, or one that derives from BaseException only), becomes a DiscoveryError naming only the exception class, or only an
         # HTTP status that is a number: the exception's text and its attributes may carry the URL, its user
         # information or its host. The error is raised after this block, so it has no __context__ either.
         # Every request is given the time left as its socket timeout, so a socket timeout means the
         # deadline has (all but) passed: it stops discovery like the deadline itself, never a fall-through.
         # Neither is raised here: an exception raised inside this block would keep ``exc`` as its
         # __context__ (``from None`` only hides it from the traceback text).
-        code = getattr(exc, "code", None) if isinstance(exc, urllib.error.HTTPError) else None
+        code = _http_status(getattr(exc, "code", None)) if isinstance(exc, urllib.error.HTTPError) else None
         if (
             isinstance(exc, TimeoutError)
             or isinstance(getattr(exc, "reason", None), TimeoutError)
             or deadline - _monotonic() <= 0
         ):
             failure = _TimedOut(f"discovery timed out after {timeout:g} s")
-        elif type(code) is int:
+        elif code is not None:
             failure = (_NotFound if code == 404 else _FetchRefused)(f"{shown} answered HTTP {code}")
         else:
             failure = _FetchRefused(f"could not fetch {shown}: {type(exc).__name__}")
@@ -653,7 +669,9 @@ def discover(
     discovery too, even when it is malformed; a body that is not UTF-8 moves on.
 
     ``timeout`` is the deadline in seconds of the whole call, all requests together, every step of
-    each request included: name resolution, connecting, TLS, the response headers and the body.
+    each request included: name resolution, connecting, TLS, the response headers and the body. Once it
+    has passed, discovery stops with the timeout error and never moves on to the next URL, also when a
+    response came in late with an error status or a body that cannot be read.
 
     ``opener`` replaces the default :mod:`urllib.request` opener (for a proxy or tests); it should
     refuse redirects as the default one does. A response answered from another URL is refused. Each
@@ -678,19 +696,38 @@ def discover(
     as_url, oidc_url = discovery_urls(issuer)
     last_error: Optional[DiscoveryError] = None
     for url, required in ((as_url, REQUIRED_AUTHORIZATION_SERVER_METADATA), (oidc_url, REQUIRED_METADATA)):
+        metadata: Optional[dict[str, Any]] = None
         try:
             metadata = _fetch_json(url, _shown(url), opener, deadline, timeout)
         except (_TimedOut, _Overloaded, _ObjectRefused):
             raise
         except _NotFound:
-            continue
+            pass
         except DiscoveryError as exc:
             last_error = exc
+        if metadata is None:
+            # A document that could not be read moves on to the next URL, unless the deadline has passed
+            # meanwhile (while its body was checked, say): then discovery stops with the timeout. Raised
+            # here, outside the except blocks, so it carries no __context__.
+            _time_left(deadline, timeout)
             continue
         _validate_metadata(metadata, issuer, issuer_loopback, required)
         break
     else:
         raise last_error or DiscoveryError(f"no discovery document found for {_shown(issuer)}")
-    jwks = _fetch_json(metadata["jwks_uri"], "jwks_uri", opener, deadline, timeout)
+    jwks: Optional[dict[str, Any]] = None
+    failure: Optional[DiscoveryError] = None
+    try:
+        jwks = _fetch_json(metadata["jwks_uri"], "jwks_uri", opener, deadline, timeout)
+    except (_TimedOut, _Overloaded, _ObjectRefused):
+        raise
+    except DiscoveryError as exc:
+        failure = exc
+    if failure is not None:
+        # A JWKS that could not be read after the deadline passed (while its body was checked, say) is the
+        # timeout, as for the discovery URLs. Checked here, outside the except blocks: no __context__.
+        _time_left(deadline, timeout)
+        raise failure
+    assert jwks is not None
     _validate_jwks(jwks)
     return Discovery(metadata=metadata, jwks=jwks)

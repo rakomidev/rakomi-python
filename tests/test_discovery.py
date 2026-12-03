@@ -1097,7 +1097,7 @@ def test_a_response_status_of_the_opener_that_is_not_a_number_is_not_shown(where
     with pytest.raises(DiscoveryError) as info:
         discover(ISSUER, opener=opener)
     assert "secret" not in str(info.value)
-    assert "answered an HTTP status that is not a number" in str(info.value)
+    assert "answered an HTTP status that is not a number from 100 to 999" in str(info.value)
     _assert_no_url_anywhere(info.value, "secret")
 
 
@@ -1260,3 +1260,193 @@ def test_a_document_url_the_url_parser_refuses_leaves_no_parser_exception_in_the
         _assert_no_url_anywhere(exc, DOCUMENT_MARKER, "jwks.json")
     else:
         pytest.skip("this Python's urlsplit accepts a bracketed host that is not an IP address")
+
+
+def test_an_interrupt_while_the_slot_owner_is_made_takes_no_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from rakomi.discovery import _Connections, _within_deadline
+
+    slots = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
+
+    def interrupted() -> None:
+        raise KeyboardInterrupt
+
+    # Stands in for an interrupt landing while the slot's owner is made: before, that was after the acquire,
+    # with nothing yet to give the slot back.
+    monkeypatch.setattr(discovery_module, "_Slot", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _within_deadline(lambda: None, _Connections(), discovery_module._monotonic() + 5.0, 5.0)
+    assert slots._value == 2  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("code", [99, 1000, 10**5000], ids=["99", "1000", "5001-digits"])
+@pytest.mark.parametrize("where", ["discovery", "jwks_uri"])
+def test_an_http_error_code_outside_100_to_999_is_not_shown(where: str, code: int) -> None:
+    routes = good_routes()
+    targets = [AS_URL, OIDC_URL] if where == "discovery" else [METADATA["jwks_uri"]]
+    for target in targets:
+        routes[target] = urllib.error.HTTPError(target, code, SECRET_URL_TEXT, {}, None)  # type: ignore[arg-type]
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    assert type(info.value) is not ValueError
+    assert str(info.value).endswith(": HTTPError")
+    _assert_no_url_anywhere(info.value, "secret", "jwks.json")
+
+
+@pytest.mark.parametrize("code", [99, 1000, 10**5000], ids=["99", "1000", "5001-digits"])
+@pytest.mark.parametrize("where", ["discovery", "jwks_uri"])
+def test_a_response_status_outside_100_to_999_is_refused_without_showing_it(where: str, code: int) -> None:
+    routes = good_routes()
+    targets = [AS_URL, OIDC_URL] if where == "discovery" else [METADATA["jwks_uri"]]
+    for target in targets:
+        routes[target] = (code, b"{}")
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    assert "answered an HTTP status that is not a number from 100 to 999" in str(info.value)
+    _assert_no_url_anywhere(info.value, "secret")
+
+
+def test_a_redirect_code_outside_100_to_999_is_not_shown() -> None:
+    from rakomi.discovery import _Connections, _fetch_body, _Redirected
+
+    class Redirecting(FakeOpener):
+        def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
+            exc = _Redirected(301)
+            exc.code = 10**5000
+            raise exc
+
+    with pytest.raises(DiscoveryError) as info:
+        _fetch_body(AS_URL, "AS", Redirecting({}), discovery_module._monotonic() + 5.0, 5.0, _Connections())
+    assert str(info.value) == "refused a redirect from AS (HTTP redirect)"
+    assert info.value.__context__ is None
+
+
+class _OpenerBaseException(BaseException):
+    """Derives from BaseException only, as some libraries' cancellation exceptions do."""
+
+
+@pytest.mark.parametrize("where", ["discovery", "jwks_uri"])
+def test_a_base_exception_of_the_opener_is_wrapped_without_its_text_or_chain(where: str) -> None:
+    routes = good_routes()
+    targets = [AS_URL, OIDC_URL] if where == "discovery" else [METADATA["jwks_uri"]]
+    for target in targets:
+        routes[target] = _OpenerBaseException(f"{target} {SECRET_URL_TEXT}")
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    assert str(info.value).endswith(": _OpenerBaseException")
+    _assert_no_url_anywhere(info.value, "secret", "jwks.json")
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), SystemExit(3), GeneratorExit()], ids=lambda e: type(e).__name__)
+def test_an_interrupt_or_exit_raised_by_the_opener_goes_on_unwrapped(exc: BaseException) -> None:
+    routes = good_routes()
+    routes[AS_URL] = exc
+    opener = FakeOpener(routes)
+    with pytest.raises(type(exc)):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]
+
+
+def _late(clock: FakeClock, route: object) -> FakeOpener:
+    """An opener whose answer comes after the deadline: the clock moves 100 s, then ``route`` answers."""
+
+    class Late(FakeOpener):
+        def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
+            clock.now += 100.0
+            return super().open(request, data, timeout)
+
+    return Late({METADATA["jwks_uri"]: route})
+
+
+def _redirected() -> Exception:
+    from rakomi.discovery import _Redirected
+
+    return _Redirected(302)
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        (500, b"{}"),
+        (404, b"{}"),
+        (0, b"{}"),
+        (200, b"{}", "https://elsewhere.example/"),
+        urllib.error.HTTPError(METADATA["jwks_uri"], 503, "x", {}, None),  # type: ignore[arg-type]
+        _redirected(),
+    ],
+    ids=["500", "404", "status-0", "other-url", "http-error", "redirect"],
+)
+def test_an_answer_after_the_deadline_is_the_timeout_error_whatever_its_status(clock: FakeClock, route: object) -> None:
+    # _fetch_body is called directly: through discover() the waiting thread may see the deadline first.
+    from rakomi.discovery import _Connections, _fetch_body
+
+    with pytest.raises(DiscoveryError, match="timed out") as info:
+        _fetch_body(METADATA["jwks_uri"], "jwks_uri", _late(clock, route), clock.now + 5.0, 5.0, _Connections())
+    assert info.value.__context__ is None
+
+
+@pytest.mark.parametrize("body", [b"[1]", b"not json"], ids=["array", "json"])
+def test_an_unreadable_last_document_after_the_deadline_is_the_timeout_error(
+    clock: FakeClock, monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    # The deadline passes after the body was read, while it is checked: the last URL then raises the
+    # timeout, not its own failure.
+    real_refusal = discovery_module._refusal
+
+    def slow_refusal(text: str) -> Any:
+        clock.now += 100.0
+        return real_refusal(text)
+
+    monkeypatch.setattr(discovery_module, "_refusal", slow_refusal)
+    opener = FakeOpener({OIDC_URL: (200, body)})
+    with pytest.raises(DiscoveryError, match="timed out") as info:
+        discover(ISSUER, opener=opener, timeout=5.0)
+    assert requested(opener) == [AS_URL, OIDC_URL]
+    assert info.value.__context__ is None
+
+
+@pytest.mark.parametrize("body", [b"[1]", b"not json"], ids=["array", "json"])
+def test_an_unreadable_jwks_after_the_deadline_is_the_timeout_error(
+    clock: FakeClock, monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    # The deadline passes after the JWKS body was read, while it is checked.
+    real_refusal = discovery_module._refusal
+
+    def slow_refusal(text: str) -> Any:
+        if text == body.decode():
+            clock.now += 100.0
+        return real_refusal(text)
+
+    monkeypatch.setattr(discovery_module, "_refusal", slow_refusal)
+    routes = good_routes()
+    routes[METADATA["jwks_uri"]] = (200, body)
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="timed out") as info:
+        discover(ISSUER, opener=opener, timeout=5.0)
+    assert requested(opener)[-1] == METADATA["jwks_uri"]
+    assert info.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "route",
+    [(404, b"{}"), (503, b"{}"), (200, b"x" * (MAX_DOCUMENT_BYTES + 1)), RuntimeError("down")],
+    ids=["404", "503", "oversize", "opener-error"],
+)
+def test_a_jwks_request_failing_after_the_deadline_is_the_timeout_error(clock: FakeClock, route: object) -> None:
+    routes = good_routes()
+    routes[METADATA["jwks_uri"]] = route
+
+    class LateJwks(FakeOpener):
+        def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
+            if request.full_url == METADATA["jwks_uri"]:
+                clock.now += 100.0
+            return super().open(request, data, timeout)
+
+    with pytest.raises(DiscoveryError, match="timed out") as info:
+        discover(ISSUER, opener=LateJwks(routes), timeout=5.0)
+    assert info.value.__context__ is None

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""``rakomi-discover <issuer>``: print the OpenID Connect provider metadata of an issuer."""
+"""``rakomi-discover <issuer>``: print the RFC 8414 or OpenID Connect metadata of an issuer."""
 
 from __future__ import annotations
 
@@ -18,8 +18,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rakomi-discover",
         description=(
-            "Fetch an issuer's OpenID Connect metadata and its JWKS over HTTPS, check them, "
-            "and print the metadata as JSON."
+            "Fetch an issuer's authorization server metadata (RFC 8414, else OpenID Connect) "
+            "and its JWKS over HTTPS, check them, and print the metadata as JSON."
         ),
     )
     parser.add_argument(
@@ -33,7 +33,7 @@ def _parser() -> argparse.ArgumentParser:
         "--timeout",
         type=float,
         default=DEFAULT_TIMEOUT,
-        help=f"seconds allowed for each request (default {DEFAULT_TIMEOUT:g})",
+        help=f"seconds allowed for the whole discovery, all requests together (default {DEFAULT_TIMEOUT:g})",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser

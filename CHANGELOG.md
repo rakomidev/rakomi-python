@@ -1,0 +1,32 @@
+# Changelog
+
+Every distribution of this repository (`rakomi`, `rakomi-sdk`, `rakomi-cli`, `rakomi-mcp`) shares
+one version.
+
+## 0.2.0
+
+Security: discovery checks every metadata document the same way, and the URLs in it more strictly.
+
+- Breaking: a metadata document that is a JSON object must pass every check, or discovery stops
+  without trying the next URL. The `issuer` is compared first and must be a string equal to the
+  issuer you passed, character for character. Then the required fields must be present and not
+  empty, and the fields `discover` knows must have the right type: `jwks_uri` and every
+  `*_endpoint` member an `https` URL without user information, the `*_supported` lists named in
+  the README lists of strings. A JSON `null` counts as the wrong type.
+- Breaking: `userinfo_endpoint`, `revocation_endpoint`, `end_session_endpoint` and every other
+  `*_endpoint` member are refused when they are not `https`; before, only `authorization_endpoint`,
+  `token_endpoint` and `jwks_uri` were checked.
+- Breaking: `timeout` (and `rakomi-discover --timeout`) is the deadline of the whole call, all
+  requests together, 10 seconds by default; it was the timeout of each request. When it passes,
+  `discover` raises `DiscoveryError` and does not try the next URL.
+- Breaking: the JWKS must hold at least one key.
+- A document that cannot be read still moves on to the next URL: a failed request, a status other
+  than 200, a redirect, more than 1 MiB, invalid JSON (nesting too deep included) or a JSON value
+  that is not an object. Every such failure is a `DiscoveryError`.
+- The 1 MiB limit and the deadline are checked after every read of the connection, so a body that
+  arrives slowly or in many chunks is cut off.
+- Plain `http` is accepted for an issuer on `localhost`, `127.0.0.1` or `[::1]`, for local
+  development, and for a URL in its metadata only when that URL is on one of those hosts too.
+  `localhost.`, other `127.x.x.x` addresses and other spellings of `::1` are refused.
+- Error messages no longer show user information or a URL read from a metadata document, and cut an
+  issuer or URL after 80 characters.

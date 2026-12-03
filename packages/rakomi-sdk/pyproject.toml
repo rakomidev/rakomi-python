@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rakomi-sdk"
-version = "0.1.1"
-description = "Rakomi SDK for Python: OpenID Connect discovery of a Rakomi issuer"
+version = "0.2.0"
+description = "Rakomi SDK for Python: authorization server metadata discovery (RFC 8414, OpenID Connect)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -21,7 +21,7 @@ classifiers = [
   "Topic :: Security",
   "Typing :: Typed",
 ]
-dependencies = ["rakomi>=0.1.1,<0.2"]
+dependencies = ["rakomi>=0.2.0,<0.3"]
 
 [project.urls]
 Homepage = "https://rakomi.com"

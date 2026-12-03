@@ -20,7 +20,7 @@ def test_reexports_the_client(module: object) -> None:
 
 
 def test_versions_agree() -> None:
-    assert {rakomi.__version__, rakomi_sdk.__version__, rakomi_mcp.__version__, cli_version} == {"0.1.1"}
+    assert {rakomi.__version__, rakomi_sdk.__version__, rakomi_mcp.__version__, cli_version} == {"0.2.0"}
 
 
 def test_cli_prints_metadata_json(capsys: pytest.CaptureFixture[str]) -> None:

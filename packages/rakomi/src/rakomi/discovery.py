@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import math
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,7 +23,7 @@ __all__ = [
 ]
 
 DEFAULT_TIMEOUT = 10.0
-"""Seconds allowed for each HTTPS request."""
+"""Seconds allowed for a whole :func:`discover` call, every request included."""
 
 MAX_DOCUMENT_BYTES = 1024 * 1024
 """Largest metadata or JWKS document accepted, in bytes."""
@@ -44,6 +47,29 @@ REQUIRED_METADATA = REQUIRED_AUTHORIZATION_SERVER_METADATA + (
 )
 """Fields the OpenID provider metadata must carry (OpenID Connect Discovery 1.0, section 3)."""
 
+STRING_LIST_FIELDS = (
+    "response_types_supported",
+    "subject_types_supported",
+    "id_token_signing_alg_values_supported",
+    "scopes_supported",
+    "grant_types_supported",
+    "response_modes_supported",
+    "token_endpoint_auth_methods_supported",
+    "code_challenge_methods_supported",
+    "claims_supported",
+)
+"""Fields that, when present, must be lists of strings."""
+
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]"})
+"""The only hosts plain ``http`` is accepted for, and only when the issuer is on one of them."""
+
+_MESSAGE_LIMIT = 80
+_READ_CHUNK = 64 * 1024
+_DIGITS = frozenset("0123456789")
+
+# The clock the deadline is measured with; tests replace it.
+_monotonic = time.monotonic
+
 
 class DiscoveryError(Exception):
     """Discovery failed: the issuer, the transport or a fetched document was refused."""
@@ -51,6 +77,10 @@ class DiscoveryError(Exception):
 
 class _NotFound(DiscoveryError):
     """The document does not exist (HTTP 404)."""
+
+
+class _TimedOut(DiscoveryError):
+    """The deadline of the discovery call passed."""
 
 
 class Opener(Protocol):
@@ -75,85 +105,183 @@ class Discovery:
         return str(self.metadata["jwks_uri"])
 
 
+def _shown(value: str) -> str:
+    """``value`` as it may appear in an error message: no user information, at most 80 characters, quoted."""
+    scheme_end = value.find("://")
+    if scheme_end != -1:
+        start = scheme_end + 3
+        ends = [i for i in (value.find(c, start) for c in "/?#") if i != -1]
+        end = min(ends) if ends else len(value)
+        at = value.rfind("@", start, end)
+        if at != -1:
+            value = value[:start] + value[at + 1 :]
+    if len(value) > _MESSAGE_LIMIT:
+        value = value[:_MESSAGE_LIMIT] + "…"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _field(name: str) -> str:
+    return name if len(name) <= _MESSAGE_LIMIT else name[:_MESSAGE_LIMIT] + "…"
+
+
+def _split_url(value: object, what: str, *, issuer: bool) -> tuple[str, str, str, str]:
+    """Checks the form of an absolute http(s) URL on the raw string; returns (scheme, authority, host, rest)."""
+    if not isinstance(value, str) or not value:
+        raise DiscoveryError(f"{what} must be a non-empty string")
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in value):
+        raise DiscoveryError(f"{what} must not contain whitespace or control characters")
+    if issuer and ("?" in value or "#" in value):
+        raise DiscoveryError(f"{what} must not have a query or fragment")
+    if value[:8].lower() == "https://":
+        scheme, rest = "https", value[8:]
+    elif value[:7].lower() == "http://":
+        scheme, rest = "http", value[7:]
+    else:
+        raise DiscoveryError(f"{what} must be an https URL")
+    ends = [i for i in (rest.find(c) for c in "/?#") if i != -1]
+    end = min(ends) if ends else len(rest)
+    authority, rest = rest[:end], rest[end:]
+    if "@" in authority:
+        raise DiscoveryError(f"{what} must not carry user information")
+    if "\\" in authority:
+        raise DiscoveryError(f"{what} has an invalid host")
+    host = authority
+    colon = authority.rfind(":")
+    if colon != -1 and authority[colon + 1 :] and set(authority[colon + 1 :]) <= _DIGITS:
+        host = authority[:colon]
+    if not host:
+        raise DiscoveryError(f"{what} has no host")
+    if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        raise DiscoveryError(f"{what} has an invalid host")
+    try:
+        parts = urllib.parse.urlsplit(value)
+        parts.port
+    except ValueError:
+        raise DiscoveryError(f"{what} is not a valid URL") from None
+    if not parts.hostname:
+        raise DiscoveryError(f"{what} has no host")
+    return scheme, authority, host, rest
+
+
+def _is_loopback(host: str) -> bool:
+    return host.isascii() and host.lower() in LOOPBACK_HOSTS
+
+
+def _check_issuer(issuer: object) -> bool:
+    """Checks the issuer passed in; returns whether it is on a loopback host."""
+    scheme, _, host, _ = _split_url(issuer, "issuer", issuer=True)
+    loopback = _is_loopback(host)
+    if scheme == "http" and not loopback:
+        raise DiscoveryError("issuer must be an https URL (http only for localhost, 127.0.0.1 or [::1])")
+    return loopback
+
+
+def _check_document_url(value: object, what: str, issuer_loopback: bool) -> None:
+    scheme, _, host, _ = _split_url(value, what, issuer=False)
+    if scheme == "http" and not (issuer_loopback and _is_loopback(host)):
+        raise DiscoveryError(f"{what} must be an https URL")
+
+
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        raise DiscoveryError(f"refused redirect from {req.full_url} (HTTP {code})")
+        raise DiscoveryError(f"refused a redirect from {_shown(req.full_url)} (HTTP {code})")
 
 
 def _default_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(_RefuseRedirects())
 
 
-def _require_https(url: str, what: str) -> urllib.parse.SplitResult:
-    if not isinstance(url, str) or not url:
-        raise DiscoveryError(f"{what} must be a non-empty string")
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme != "https":
-        raise DiscoveryError(f"{what} must use https: {url}")
-    if not parts.hostname:
-        raise DiscoveryError(f"{what} has no host: {url}")
-    if parts.username is not None or parts.password is not None:
-        raise DiscoveryError(f"{what} must not carry credentials")
-    return parts
+def _time_left(deadline: float, timeout: float) -> float:
+    left = deadline - _monotonic()
+    if left <= 0:
+        raise _TimedOut(f"discovery timed out after {timeout:g} s")
+    return left
 
 
-def _fetch_json(url: str, opener: Opener, timeout: float) -> dict[str, Any]:
+def _socket_of(response: Any) -> Any:
+    # http.client.HTTPResponse keeps its socket at fp.raw._sock (a private attribute). Lowering that socket's
+    # timeout to the time left is the only way the standard library offers to bound a single read by the
+    # deadline; a response without it (a custom opener) is bounded between reads only.
+    sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+    return sock if callable(getattr(sock, "settimeout", None)) else None
+
+
+def _read_bounded(response: Any, url: str, deadline: float, timeout: float) -> bytes:
+    # read1 returns what one read of the connection yields, so the deadline is checked between reads even
+    # when a chunked body drips in; read would wait for the whole requested amount.
+    read = getattr(response, "read1", None) or response.read
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        left = _time_left(deadline, timeout)
+        sock = _socket_of(response)
+        if sock is not None:
+            sock.settimeout(left)
+        chunk = read(min(_READ_CHUNK, MAX_DOCUMENT_BYTES + 1 - size))
+        _time_left(deadline, timeout)
+        if not chunk:
+            return b"".join(chunks)
+        size += len(chunk)
+        if size > MAX_DOCUMENT_BYTES:
+            raise DiscoveryError(f"{_shown(url)} returned more than {MAX_DOCUMENT_BYTES} bytes")
+        chunks.append(chunk)
+
+
+def _fetch_json(url: str, opener: Opener, deadline: float, timeout: float) -> dict[str, Any]:
+    left = _time_left(deadline, timeout)
     request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     try:
-        with opener.open(request, timeout=timeout) as response:
+        with opener.open(request, timeout=left) as response:
             status = getattr(response, "status", None)
             if status == 404:
-                raise _NotFound(f"{url} answered HTTP 404")
+                raise _NotFound(f"{_shown(url)} answered HTTP 404")
             if status != 200:
-                raise DiscoveryError(f"{url} answered HTTP {status}")
-            final_url = response.geturl()
-            if final_url != url:
-                raise DiscoveryError(f"{url} was answered from another URL: {final_url}")
-            body = response.read(MAX_DOCUMENT_BYTES + 1)
+                raise DiscoveryError(f"{_shown(url)} answered HTTP {status}")
+            if response.geturl() != url:
+                raise DiscoveryError(f"{_shown(url)} was answered from another URL; redirects are refused")
+            body = _read_bounded(response, url, deadline, timeout)
     except DiscoveryError:
         raise
     except urllib.error.HTTPError as exc:
         error = _NotFound if exc.code == 404 else DiscoveryError
-        raise error(f"{url} answered HTTP {exc.code}") from None
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise DiscoveryError(f"could not fetch {url}: {exc}") from None
-    if len(body) > MAX_DOCUMENT_BYTES:
-        raise DiscoveryError(f"{url} returned more than {MAX_DOCUMENT_BYTES} bytes")
+        raise error(f"{_shown(url)} answered HTTP {exc.code}") from None
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+        _time_left(deadline, timeout)
+        raise DiscoveryError(f"could not fetch {_shown(url)}: {type(exc).__name__}") from None
     try:
         document = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise DiscoveryError(f"{url} did not return valid JSON") from None
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise DiscoveryError(f"{_shown(url)} did not return valid JSON") from None
     if not isinstance(document, dict):
-        raise DiscoveryError(f"{url} did not return a JSON object")
+        raise DiscoveryError(f"{_shown(url)} did not return a JSON object")
     return document
 
 
-def _validate_metadata(metadata: dict[str, Any], issuer: str, required: tuple[str, ...]) -> None:
-    missing = [name for name in required if name not in metadata]
+def _validate_metadata(
+    metadata: dict[str, Any], issuer: str, issuer_loopback: bool, required: tuple[str, ...]
+) -> None:
+    if "issuer" not in metadata:
+        raise DiscoveryError("provider metadata is missing: issuer")
+    named = metadata["issuer"]
+    if not isinstance(named, str):
+        raise DiscoveryError("provider metadata member issuer is not a string")
+    if named != issuer:
+        raise DiscoveryError(f"provider metadata names issuer {_shown(named)}, expected {_shown(issuer)}")
+    missing = [name for name in required if name not in metadata or metadata[name] in ("", [])]
     if missing:
         raise DiscoveryError(f"provider metadata is missing: {', '.join(missing)}")
-    if metadata["issuer"] != issuer:
-        raise DiscoveryError(
-            f"provider metadata names issuer {metadata['issuer']!r}, expected {issuer!r}"
-        )
-    for name in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
-        _require_https(metadata[name], name)
-    for name in (
-        "response_types_supported",
-        "subject_types_supported",
-        "id_token_signing_alg_values_supported",
-    ):
-        if name not in metadata:
-            continue
-        value = metadata[name]
-        if not isinstance(value, list) or not value or not all(isinstance(v, str) for v in value):
-            raise DiscoveryError(f"{name} must be a non-empty list of strings")
+    for name, value in metadata.items():
+        if name == "jwks_uri" or name.endswith("_endpoint"):
+            _check_document_url(value, _field(name), issuer_loopback)
+        elif name in STRING_LIST_FIELDS:
+            if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                raise DiscoveryError(f"{name} must be a list of strings")
 
 
 def _validate_jwks(jwks: dict[str, Any]) -> None:
     keys = jwks.get("keys")
-    if not isinstance(keys, list) or not all(isinstance(key, dict) for key in keys):
-        raise DiscoveryError("JWKS must carry a 'keys' list of JSON objects")
+    if not isinstance(keys, list) or not keys or not all(isinstance(key, dict) for key in keys):
+        raise DiscoveryError("JWKS must carry a non-empty 'keys' list of JSON objects")
 
 
 def discovery_urls(issuer: str) -> list[str]:
@@ -165,9 +293,10 @@ def discovery_urls(issuer: str) -> list[str]:
     2. OpenID Connect Discovery 1.0, section 4: the well-known segment is appended,
        ``https://host/t/x/.well-known/openid-configuration``.
     """
-    parts = _require_https(issuer, "issuer")
-    path = parts.path.rstrip("/")
-    origin = f"{parts.scheme}://{parts.netloc}"
+    _check_issuer(issuer)
+    scheme, authority, _, path = _split_url(issuer, "issuer", issuer=True)
+    origin = f"{issuer[: len(scheme)]}://{authority}"
+    path = path.rstrip("/")
     return [origin + AUTHORIZATION_SERVER_WELL_KNOWN_PATH + path, origin + path + WELL_KNOWN_PATH]
 
 
@@ -182,40 +311,54 @@ def discover(
     ``issuer`` is the exact issuer identifier, for example ``"https://api.rakomi.com/t/tn_…"``: for
     Rakomi, the issuer of the environment whose tokens you accept, as its tokens carry it in ``iss``.
     There is no default; ``"https://api.rakomi.com"`` on its own is the issuer of the Rakomi
-    platform, not of your tenant, and its keys never verify your tokens.
+    platform, not of your tenant, and its keys never verify your tokens. It must be an ``https`` URL
+    without user information, query or fragment; plain ``http`` only on ``localhost``, ``127.0.0.1``
+    or ``[::1]``.
 
-    The metadata is read from the first of :func:`discovery_urls` that answers with a JSON object:
-    a URL that cannot be fetched or read moves on to the next one. The document read must name
-    exactly ``issuer`` as its issuer, or discovery stops; RFC 8414 metadata must carry the fields in
+    The metadata is read from the first of :func:`discovery_urls` that answers HTTP 200 with a JSON
+    object: a URL that cannot be fetched or read (an error status, a redirect, more than
+    :data:`MAX_DOCUMENT_BYTES`, invalid JSON, a value that is not an object) moves on to the next
+    one. A JSON object that is read must pass every check, or discovery stops without trying the
+    next URL: its ``issuer`` must be exactly ``issuer``; RFC 8414 metadata must carry the fields in
     :data:`REQUIRED_AUTHORIZATION_SERVER_METADATA`, an OpenID Connect document those in
-    :data:`REQUIRED_METADATA`. Every document is fetched over HTTPS only; redirects are refused.
+    :data:`REQUIRED_METADATA`; ``jwks_uri`` and every ``*_endpoint`` member must be an ``https`` URL
+    without user information (``http`` only on a loopback host, when the issuer is on one too); the
+    fields in :data:`STRING_LIST_FIELDS` must be lists of strings.
+
+    ``timeout`` is the deadline in seconds of the whole call, all requests together.
 
     ``opener`` replaces the default :mod:`urllib.request` opener (for a proxy or tests); it should
-    refuse redirects as the default one does.
+    refuse redirects as the default one does. A response answered from another URL is refused.
 
     Raises :class:`DiscoveryError` on any refusal.
     """
-    parts = _require_https(issuer, "issuer")
-    if parts.query or parts.fragment:
-        raise DiscoveryError("issuer must not have a query or fragment")
-    if timeout <= 0:
-        raise DiscoveryError("timeout must be positive")
+    issuer_loopback = _check_issuer(issuer)
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise DiscoveryError("timeout must be a positive number of seconds")
+    deadline = _monotonic() + timeout
     opener = opener if opener is not None else _default_opener()
 
     as_url, oidc_url = discovery_urls(issuer)
     last_error: Optional[DiscoveryError] = None
     for url, required in ((as_url, REQUIRED_AUTHORIZATION_SERVER_METADATA), (oidc_url, REQUIRED_METADATA)):
         try:
-            metadata = _fetch_json(url, opener, timeout)
+            metadata = _fetch_json(url, opener, deadline, timeout)
+        except _TimedOut:
+            raise
         except _NotFound:
             continue
         except DiscoveryError as exc:
             last_error = exc
             continue
-        _validate_metadata(metadata, issuer, required)
+        _validate_metadata(metadata, issuer, issuer_loopback, required)
         break
     else:
-        raise last_error or DiscoveryError(f"no discovery document found for {issuer}")
-    jwks = _fetch_json(metadata["jwks_uri"], opener, timeout)
+        raise last_error or DiscoveryError(f"no discovery document found for {_shown(issuer)}")
+    jwks = _fetch_json(metadata["jwks_uri"], opener, deadline, timeout)
     _validate_jwks(jwks)
     return Discovery(metadata=metadata, jwks=jwks)

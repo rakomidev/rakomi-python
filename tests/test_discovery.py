@@ -928,3 +928,55 @@ def test_a_start_interrupted_after_the_thread_began_releases_its_slot_once(monke
     assert slots._value == 2  # type: ignore[attr-defined]
     assert slots.acquire(blocking=False) and slots.acquire(blocking=False)
     assert not slots.acquire(blocking=False)
+
+
+def test_object_nested_exactly_500_deep_is_read() -> None:
+    body = '{"x": ' + "[" * 499 + "]" * 499 + ", " + AS_BODY[1:]
+    routes = good_routes()
+    routes[AS_URL] = (200, body.encode())
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, METADATA["jwks_uri"]]
+
+
+def test_object_nested_501_deep_stops_discovery() -> None:
+    body = '{"x": ' + "[" * 500 + "]" * 500 + ", " + AS_BODY[1:]
+    routes = good_routes()
+    routes[AS_URL] = (200, body.encode())
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="nested too deep"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]
+
+
+def test_brackets_after_an_escaped_quote_are_inside_the_string() -> None:
+    body = '{"x": "\\"' + "[{" * 600 + '\\"", ' + AS_BODY[1:]
+    opener = FakeOpener(as_routes(dict(AS_METADATA)))
+    opener.routes[AS_URL] = (200, body.encode())
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, METADATA["jwks_uri"]]
+
+
+def test_brackets_after_an_escaped_quote_in_an_unclosed_string_are_not_counted() -> None:
+    # The string never closes, so the brackets are inside it: no depth refusal, the body is malformed and
+    # falls through like other invalid JSON.
+    routes = good_routes()
+    routes[AS_URL] = (200, ('{"x": "a\\"' + "[" * 600).encode())
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, OIDC_URL, METADATA["jwks_uri"]]
+
+
+def test_the_slot_is_released_when_the_opener_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
+    routes = good_routes()
+    routes[AS_URL] = urllib.error.URLError("down")
+    routes[OIDC_URL] = RuntimeError("opener bug")
+    opener = FakeOpener(routes)
+    with pytest.raises(RuntimeError, match="opener bug"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL, OIDC_URL]
+    assert slots._value == 1  # type: ignore[attr-defined]

@@ -846,3 +846,14 @@ def test_object_after_json_whitespace_is_an_object_start() -> None:
     with pytest.raises(DiscoveryError, match="nested too deep"):
         discover(ISSUER, opener=opener)
     assert requested(opener) == [AS_URL]
+
+
+@pytest.mark.parametrize("closers", ["}" * 600, "]" * 600, "}]" * 300])
+def test_closing_brackets_at_depth_zero_cannot_hide_the_depth_that_follows(closers: str) -> None:
+    # The scan's depth never goes below zero, so 600 extra closers do not buy 600 extra levels.
+    routes = good_routes()
+    routes[AS_URL] = (200, ("{" + closers + "[" * 501).encode())
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="nested too deep"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]

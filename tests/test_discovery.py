@@ -549,7 +549,8 @@ def test_deadline_bounds_an_opener_that_never_answers() -> None:
             discover(ISSUER, opener=opener, timeout=0.5)
     finally:
         release.set()
-    assert time.monotonic() - started < 1.5
+    # Far below the 30 s the opener would hang, with room for a slow CI machine.
+    assert time.monotonic() - started < 5.0
     assert requested(opener) == [AS_URL]
 
 

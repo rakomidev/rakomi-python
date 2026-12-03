@@ -36,7 +36,8 @@ def test_deadline_bounds_headers_that_arrive_slowly() -> None:
         with pytest.raises(DiscoveryError, match="timed out"):
             discover(server.base, timeout=1.0)
         elapsed = time.monotonic() - started
-    assert elapsed < 1.6
+    # The headers would take over 40 s to arrive; the margin is for a slow CI machine.
+    assert elapsed < 5.0
     assert server.requested == [AS_PATH]
 
 

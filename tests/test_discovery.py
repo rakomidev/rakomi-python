@@ -545,3 +545,13 @@ def test_deadline_bounds_an_opener_that_never_answers() -> None:
         release.set()
     assert time.monotonic() - started < 1.5
     assert requested(opener) == [AS_URL]
+
+
+@pytest.mark.parametrize("exc", [TimeoutError("timed out"), urllib.error.URLError(TimeoutError("timed out"))])
+def test_socket_timeout_just_before_the_deadline_stops_discovery(exc: BaseException) -> None:
+    routes = good_routes()
+    routes[AS_URL] = exc
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="timed out"):
+        discover(ISSUER, opener=opener, timeout=10.0)
+    assert requested(opener) == [AS_URL]

@@ -11,6 +11,8 @@ Security: fixes from the review of 0.2.0's discovery.
   and the response headers as well as the body. Before, those steps were bounded only by a socket
   timeout per read, so a server sending its headers slowly could hold `discover` far past the
   deadline. A caller's `opener` is bounded the same way.
+- A socket timeout (also wrapped in `URLError`) stops discovery as the deadline does; when it came
+  just before the deadline it used to move on to the next URL.
 
 ## 0.2.0
 

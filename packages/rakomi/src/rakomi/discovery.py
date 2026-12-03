@@ -340,6 +340,10 @@ def _fetch_body(url: str, opener: Opener, deadline: float, timeout: float, conne
         error = _NotFound if exc.code == 404 else DiscoveryError
         raise error(f"{_shown(url)} answered HTTP {exc.code}") from None
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+        # Every request is given the time left as its socket timeout, so a socket timeout means the
+        # deadline has (all but) passed: it stops discovery like the deadline itself, never a fall-through.
+        if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+            raise _TimedOut(f"discovery timed out after {timeout:g} s") from None
         _time_left(deadline, timeout)
         raise DiscoveryError(f"could not fetch {_shown(url)}: {type(exc).__name__}") from None
 

@@ -206,11 +206,16 @@ def _split_url(value: object, what: str, *, issuer: bool) -> tuple[str, str, str
         raise DiscoveryError(f"{what} has no host")
     if ":" in host and not (host.startswith("[") and host.endswith("]")):
         raise DiscoveryError(f"{what} has an invalid host")
+    # Raised after the except block: the parser's exception (which may quote the value) is not kept as
+    # the error's __context__.
+    parts = None
     try:
         parts = urllib.parse.urlsplit(value)
         parts.port
     except ValueError:
-        raise DiscoveryError(f"{what} is not a valid URL") from None
+        parts = None
+    if parts is None:
+        raise DiscoveryError(f"{what} is not a valid URL")
     if not parts.hostname:
         raise DiscoveryError(f"{what} has no host")
     return scheme, authority, host, rest
@@ -538,27 +543,38 @@ def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: 
     body = _within_deadline(
         lambda: _fetch_body(url, shown, opener, deadline, timeout, connections), connections, deadline, timeout
     )
+    # Every error below is raised outside the except blocks: an exception of the decoder or the parser
+    # holds the document (its bytes or its text) and would otherwise stay reachable as __context__.
+    text: Optional[str] = None
     try:
         text = body.decode("utf-8")
     except UnicodeDecodeError:
-        raise DiscoveryError(f"{shown} did not return valid JSON") from None
+        pass
+    if text is None:
+        raise DiscoveryError(f"{shown} did not return valid JSON")
+    starts_as_object = text.lstrip(" \t\n\r").startswith("{")
     refusal = _refusal(text)
     if refusal is not None:
         # A body that starts as an object was received as one: it counts as read and stops discovery,
         # malformed or not, as in every Rakomi SDK. Any other root moves on like other invalid JSON.
-        if text.lstrip(" \t\n\r").startswith("{"):
+        if starts_as_object:
             raise _ObjectRefused(f"{shown} returned a JSON object {refusal}")
         raise DiscoveryError(f"{shown} did not return valid JSON")
+    document: Any = None
+    failure: Optional[DiscoveryError] = None
     try:
         document = json.loads(text)
     except RecursionError:
         # The parser gave up on nesting depth only. A root object was still received, so the document
         # counts as read, as in every Rakomi SDK whatever its parser's depth limit.
-        if text.lstrip(" \t\n\r").startswith("{"):
-            raise _ObjectRefused(f"{shown} returned a JSON object nested too deep") from None
-        raise DiscoveryError(f"{shown} did not return valid JSON") from None
+        if starts_as_object:
+            failure = _ObjectRefused(f"{shown} returned a JSON object nested too deep")
+        else:
+            failure = DiscoveryError(f"{shown} did not return valid JSON")
     except ValueError:
-        raise DiscoveryError(f"{shown} did not return valid JSON") from None
+        failure = DiscoveryError(f"{shown} did not return valid JSON")
+    if failure is not None:
+        raise failure
     if not isinstance(document, dict):
         raise DiscoveryError(f"{shown} did not return a JSON object")
     return document

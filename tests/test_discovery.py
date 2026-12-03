@@ -1224,3 +1224,39 @@ def test_an_interrupt_of_start_while_the_request_runs_keeps_the_slot_until_it_en
     started[0].join(5)
     assert not started[0].is_alive()
     assert slots._value == 2  # type: ignore[attr-defined]
+
+
+DOCUMENT_MARKER = "doc-text-7f3a"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        ('{"issuer": "' + DOCUMENT_MARKER + '", ').encode(),  # not valid JSON: ValueError
+        b'{"issuer": "' + DOCUMENT_MARKER.encode() + b'\xff"}',  # not UTF-8: UnicodeDecodeError
+    ],
+    ids=["json", "utf8"],
+)
+@pytest.mark.parametrize("where", ["discovery", "jwks_uri"])
+def test_an_unreadable_document_leaves_no_parser_exception_in_the_chain(where: str, body: bytes) -> None:
+    routes = good_routes()
+    targets = [AS_URL, OIDC_URL] if where == "discovery" else [METADATA["jwks_uri"]]
+    for target in targets:
+        routes[target] = (200, body)
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="did not return valid JSON") as info:
+        discover(ISSUER, opener=opener)
+    _assert_no_url_anywhere(info.value, DOCUMENT_MARKER, "jwks.json")
+
+
+def test_a_document_url_the_url_parser_refuses_leaves_no_parser_exception_in_the_chain() -> None:
+    metadata = dict(METADATA)
+    metadata["jwks_uri"] = f"https://[{DOCUMENT_MARKER}]/jwks.json"
+    opener = FakeOpener(good_routes(metadata))
+    try:
+        discover(ISSUER, opener=opener)
+    except DiscoveryError as exc:
+        assert str(exc) == '"jwks_uri" is not a valid URL'
+        _assert_no_url_anywhere(exc, DOCUMENT_MARKER, "jwks.json")
+    else:
+        pytest.skip("this Python's urlsplit accepts a bracketed host that is not an IP address")

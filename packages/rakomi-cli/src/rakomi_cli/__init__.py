@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: MIT
 """Command-line tools for Rakomi."""
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"

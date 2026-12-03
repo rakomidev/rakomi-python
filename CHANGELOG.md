@@ -3,6 +3,28 @@
 Every distribution of this repository (`rakomi`, `rakomi-sdk`, `rakomi-cli`, `rakomi-mcp`) shares
 one version.
 
+## 0.2.3
+
+Security: fixes from the review of 0.2.2's discovery.
+
+- Error messages also escape unassigned (Unicode category Cn, as known to the running Python) and
+  private-use (Co) characters as `\uxxxx`.
+- The scan of a body before parsing runs in constant memory: it looks for one escape, quote or
+  bracket at a time. Before, a 1 MiB string could make the regex engine hold memory in proportion to
+  its length.
+- Any exception an `opener` or the body read raises, whatever its class, becomes a `DiscoveryError`
+  that names only the exception class and carries no exception chain (its text could hold the URL):
+  on a discovery URL it moves on to the next URL, on `jwks_uri` it stops discovery. Before, only
+  urllib, `http.client`, `OSError` and `ValueError` errors were wrapped; others left `discover`
+  unchanged. A failure after the deadline is still the timeout error.
+- A request thread's slot is released exactly once, also when starting the thread fails or is
+  interrupted. A thread that cannot be started stops discovery with `DiscoveryError`.
+- Tests: a body that is not UTF-8 moves on even when it starts as a too-deep object or holds an
+  unpaired surrogate escape; only JSON whitespace (space, tab, newline, carriage return) may come
+  before the `{` of a body that starts as an object; closing brackets before the first opening one
+  cannot hide the depth that follows; depth 500 is read and 501 stops; brackets after an escaped
+  quote inside a string are not counted; the slot is released when the opener raises.
+
 ## 0.2.2
 
 Security: fixes from the review of 0.2.1's discovery.

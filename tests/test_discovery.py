@@ -640,6 +640,10 @@ UNSAFE_CHARACTERS = {
     "\u2029": "\\u2029",  # PARAGRAPH SEPARATOR
     "\u200e": "\\u200e",  # LEFT-TO-RIGHT MARK
     "\U000e0001": "\\udb40\\udc01",  # LANGUAGE TAG
+    "\ue000": "\\ue000",  # private use (Co)
+    "\U000f0000": "\\udb80\\udc00",  # supplementary private use (Co)
+    "\u0378": "\\u0378",  # unassigned (Cn)
+    "\U000e0080": "\\udb40\\udc80",  # unassigned (Cn)
 }
 
 
@@ -817,3 +821,214 @@ def test_deep_or_surrogate_arrays_and_non_utf8_objects_fall_through(body: bytes)
     opener = FakeOpener(routes)
     assert discover(ISSUER, opener=opener).issuer == ISSUER
     assert requested(opener)[:2] == [AS_URL, OIDC_URL]
+
+
+@pytest.mark.parametrize("body", [b'{"x": "\xff", "a":' + b"[" * 600, b'{"x": "\xff\\ud800"}', b'\xff{"a":' + b"[" * 600])
+def test_non_utf8_object_falls_through_even_when_too_deep_or_holding_an_unpaired_surrogate(body: bytes) -> None:
+    # The UTF-8 check runs before the scan, so the scan's refusals never apply to a non-UTF-8 body.
+    routes = good_routes()
+    routes[AS_URL] = (200, body)
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, OIDC_URL, METADATA["jwks_uri"]]
+
+
+@pytest.mark.parametrize("lead", ["\u00a0", "\u3000", "\u2003", "\ufeff", "\x0b", "\x0c"])
+def test_object_after_non_json_whitespace_is_not_an_object_start(lead: str) -> None:
+    # Only JSON whitespace (space, tab, newline, carriage return) may come before the "{" of an object.
+    routes = good_routes()
+    routes[AS_URL] = (200, (lead + '{"a":' + "[" * 600).encode())
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, OIDC_URL, METADATA["jwks_uri"]]
+
+
+def test_object_after_json_whitespace_is_an_object_start() -> None:
+    routes = good_routes()
+    routes[AS_URL] = (200, (' \t\r\n{"a":' + "[" * 600).encode())
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="nested too deep"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]
+
+
+@pytest.mark.parametrize("closers", ["}" * 600, "]" * 600, "}]" * 300])
+def test_closing_brackets_at_depth_zero_cannot_hide_the_depth_that_follows(closers: str) -> None:
+    # The scan's depth never goes below zero, so 600 extra closers do not buy 600 extra levels.
+    routes = good_routes()
+    routes[AS_URL] = (200, ("{" + closers + "[" * 501).encode())
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="nested too deep"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]
+
+
+@pytest.mark.parametrize("unit", ["a", "\\n", "\\ud83d\\ude00", '\\"'])
+def test_a_string_of_almost_1_mib_is_scanned_in_constant_memory(unit: str) -> None:
+    import tracemalloc
+
+    from rakomi.discovery import _refusal
+
+    room = MAX_DOCUMENT_BYTES - len(AS_BODY) - 16
+    body = '{"x": "' + unit * (room // len(unit)) + '", ' + AS_BODY[1:]
+    assert len(body.encode()) <= MAX_DOCUMENT_BYTES
+    tracemalloc.start()
+    try:
+        assert _refusal(body) is None
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 64 * 1024
+
+    routes = good_routes()
+    routes[AS_URL] = (200, body.encode())
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, METADATA["jwks_uri"]]
+
+
+def test_a_thread_that_cannot_start_releases_its_slot_and_stops_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    slots = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
+
+    def cannot_start(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", cannot_start)
+    opener = FakeOpener(good_routes())
+    with pytest.raises(DiscoveryError, match="could not start"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == []
+    assert slots._value == 2  # type: ignore[attr-defined]
+
+
+def test_a_start_interrupted_after_the_thread_began_releases_its_slot_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from rakomi.discovery import _Connections, _within_deadline
+
+    slots = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
+    real_start = threading.Thread.start
+    started: list[threading.Thread] = []
+
+    def start_then_interrupt(self: threading.Thread) -> None:
+        real_start(self)
+        started.append(self)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(threading.Thread, "start", start_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _within_deadline(lambda: None, _Connections(), discovery_module._monotonic() + 5.0, 5.0)
+    started[0].join(5)
+    assert not started[0].is_alive()
+    # A second release would have raised ValueError on the bounded semaphore or left it above its bound.
+    assert slots._value == 2  # type: ignore[attr-defined]
+    assert slots.acquire(blocking=False) and slots.acquire(blocking=False)
+    assert not slots.acquire(blocking=False)
+
+
+def test_object_nested_exactly_500_deep_is_read() -> None:
+    body = '{"x": ' + "[" * 499 + "]" * 499 + ", " + AS_BODY[1:]
+    routes = good_routes()
+    routes[AS_URL] = (200, body.encode())
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, METADATA["jwks_uri"]]
+
+
+def test_object_nested_501_deep_stops_discovery() -> None:
+    body = '{"x": ' + "[" * 500 + "]" * 500 + ", " + AS_BODY[1:]
+    routes = good_routes()
+    routes[AS_URL] = (200, body.encode())
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="nested too deep"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]
+
+
+def test_brackets_after_an_escaped_quote_are_inside_the_string() -> None:
+    body = '{"x": "\\"' + "[{" * 600 + '\\"", ' + AS_BODY[1:]
+    opener = FakeOpener(as_routes(dict(AS_METADATA)))
+    opener.routes[AS_URL] = (200, body.encode())
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, METADATA["jwks_uri"]]
+
+
+def test_brackets_after_an_escaped_quote_in_an_unclosed_string_are_not_counted() -> None:
+    # The string never closes, so the brackets are inside it: no depth refusal, the body is malformed and
+    # falls through like other invalid JSON.
+    routes = good_routes()
+    routes[AS_URL] = (200, ('{"x": "a\\"' + "[" * 600).encode())
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, OIDC_URL, METADATA["jwks_uri"]]
+
+
+def test_the_slot_is_released_when_the_opener_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
+    routes = good_routes()
+    routes[AS_URL] = urllib.error.URLError("down")
+    routes[OIDC_URL] = RuntimeError("opener bug")
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError, match="RuntimeError"):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL, OIDC_URL]
+    assert slots._value == 1  # type: ignore[attr-defined]
+
+
+SECRET_URL_TEXT = "https://user:secret@issuer.example/.well-known/x"
+
+
+@pytest.mark.parametrize("exc", [RuntimeError(SECRET_URL_TEXT), KeyError(SECRET_URL_TEXT), Exception(SECRET_URL_TEXT)])
+def test_any_opener_exception_on_a_discovery_url_falls_through_without_its_text_or_chain(exc: Exception) -> None:
+    routes = good_routes()
+    routes[AS_URL] = exc
+    routes[OIDC_URL] = exc
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL, OIDC_URL]
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__ is True
+    assert "secret" not in str(info.value) and SECRET_URL_TEXT not in str(info.value)
+    assert type(exc).__name__ in str(info.value)
+
+    routes = good_routes()
+    routes[AS_URL] = exc
+    opener = FakeOpener(routes)
+    assert discover(ISSUER, opener=opener).issuer == ISSUER
+    assert requested(opener) == [AS_URL, OIDC_URL, METADATA["jwks_uri"]]
+
+
+def test_any_opener_exception_on_jwks_uri_stops_without_its_text_or_chain() -> None:
+    routes = good_routes()
+    routes[METADATA["jwks_uri"]] = RuntimeError(f"failed {METADATA['jwks_uri']} {SECRET_URL_TEXT}")
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL, OIDC_URL, METADATA["jwks_uri"]]
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__ is True
+    message = str(info.value)
+    assert METADATA["jwks_uri"] not in message and "secret" not in message
+    assert message == "could not fetch jwks_uri: RuntimeError"
+
+
+def test_an_opener_exception_after_the_deadline_is_the_timeout_error(clock: FakeClock) -> None:
+    class LateFailure(FakeOpener):
+        def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
+            self.requests.append((request, timeout))
+            clock.now += 100.0
+            raise RuntimeError(request.full_url)
+
+    opener = LateFailure(good_routes())
+    with pytest.raises(DiscoveryError, match="timed out") as info:
+        discover(ISSUER, opener=opener, timeout=5.0)
+    assert requested(opener) == [AS_URL]
+    assert ISSUER not in str(info.value)

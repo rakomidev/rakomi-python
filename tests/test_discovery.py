@@ -1350,3 +1350,61 @@ def test_an_interrupt_or_exit_raised_by_the_opener_goes_on_unwrapped(exc: BaseEx
     with pytest.raises(type(exc)):
         discover(ISSUER, opener=opener)
     assert requested(opener) == [AS_URL]
+
+
+def _late(clock: FakeClock, route: object) -> FakeOpener:
+    """An opener whose answer comes after the deadline: the clock moves 100 s, then ``route`` answers."""
+
+    class Late(FakeOpener):
+        def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
+            clock.now += 100.0
+            return super().open(request, data, timeout)
+
+    return Late({METADATA["jwks_uri"]: route})
+
+
+def _redirected() -> Exception:
+    from rakomi.discovery import _Redirected
+
+    return _Redirected(302)
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        (500, b"{}"),
+        (404, b"{}"),
+        (0, b"{}"),
+        (200, b"{}", "https://elsewhere.example/"),
+        urllib.error.HTTPError(METADATA["jwks_uri"], 503, "x", {}, None),  # type: ignore[arg-type]
+        _redirected(),
+    ],
+    ids=["500", "404", "status-0", "other-url", "http-error", "redirect"],
+)
+def test_an_answer_after_the_deadline_is_the_timeout_error_whatever_its_status(clock: FakeClock, route: object) -> None:
+    # _fetch_body is called directly: through discover() the waiting thread may see the deadline first.
+    from rakomi.discovery import _Connections, _fetch_body
+
+    with pytest.raises(DiscoveryError, match="timed out") as info:
+        _fetch_body(METADATA["jwks_uri"], "jwks_uri", _late(clock, route), clock.now + 5.0, 5.0, _Connections())
+    assert info.value.__context__ is None
+
+
+@pytest.mark.parametrize("body", [b"[1]", b"not json"], ids=["array", "json"])
+def test_an_unreadable_last_document_after_the_deadline_is_the_timeout_error(
+    clock: FakeClock, monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    # The deadline passes after the body was read, while it is checked: the last URL then raises the
+    # timeout, not its own failure.
+    real_refusal = discovery_module._refusal
+
+    def slow_refusal(text: str) -> Any:
+        clock.now += 100.0
+        return real_refusal(text)
+
+    monkeypatch.setattr(discovery_module, "_refusal", slow_refusal)
+    opener = FakeOpener({OIDC_URL: (200, body)})
+    with pytest.raises(DiscoveryError, match="timed out") as info:
+        discover(ISSUER, opener=opener, timeout=5.0)
+    assert requested(opener) == [AS_URL, OIDC_URL]
+    assert info.value.__context__ is None

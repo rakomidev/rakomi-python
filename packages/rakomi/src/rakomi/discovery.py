@@ -461,6 +461,9 @@ def _fetch_body(
     failure: Optional[DiscoveryError] = None
     try:
         with opener.open(request, timeout=left) as response:
+            # An answer that comes after the deadline is the timeout, whatever its status: a deadline never
+            # moves on to the next URL.
+            _time_left(deadline, timeout)
             status = _http_status(getattr(response, "status", None))
             if status is None:
                 raise _FetchRefused(f"{shown} answered an HTTP status that is not a number from 100 to 999")
@@ -473,7 +476,10 @@ def _fetch_body(
             return _read_bounded(response, shown, deadline, timeout)
     except _Redirected as exc:
         redirect = _http_status(exc.code) or "redirect"
-        failure = _FetchRefused(f"refused a redirect from {shown} (HTTP {redirect})")
+        if deadline - _monotonic() <= 0:
+            failure = _TimedOut(f"discovery timed out after {timeout:g} s")  # a deadline never moves on
+        else:
+            failure = _FetchRefused(f"refused a redirect from {shown} (HTTP {redirect})")
     except (_FetchRefused, _NotFound, _TimedOut):
         # Raised above, by this module: their text names the request only through ``shown``.
         raise
@@ -663,7 +669,9 @@ def discover(
     discovery too, even when it is malformed; a body that is not UTF-8 moves on.
 
     ``timeout`` is the deadline in seconds of the whole call, all requests together, every step of
-    each request included: name resolution, connecting, TLS, the response headers and the body.
+    each request included: name resolution, connecting, TLS, the response headers and the body. Once it
+    has passed, discovery stops with the timeout error and never moves on to the next URL, also when a
+    response came in late with an error status or a body that cannot be read.
 
     ``opener`` replaces the default :mod:`urllib.request` opener (for a proxy or tests); it should
     refuse redirects as the default one does. A response answered from another URL is refused. Each
@@ -688,14 +696,20 @@ def discover(
     as_url, oidc_url = discovery_urls(issuer)
     last_error: Optional[DiscoveryError] = None
     for url, required in ((as_url, REQUIRED_AUTHORIZATION_SERVER_METADATA), (oidc_url, REQUIRED_METADATA)):
+        metadata: Optional[dict[str, Any]] = None
         try:
             metadata = _fetch_json(url, _shown(url), opener, deadline, timeout)
         except (_TimedOut, _Overloaded, _ObjectRefused):
             raise
         except _NotFound:
-            continue
+            pass
         except DiscoveryError as exc:
             last_error = exc
+        if metadata is None:
+            # A document that could not be read moves on to the next URL, unless the deadline has passed
+            # meanwhile (while its body was checked, say): then discovery stops with the timeout. Raised
+            # here, outside the except blocks, so it carries no __context__.
+            _time_left(deadline, timeout)
             continue
         _validate_metadata(metadata, issuer, issuer_loopback, required)
         break

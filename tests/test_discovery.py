@@ -1323,3 +1323,30 @@ def test_a_redirect_code_outside_100_to_999_is_not_shown() -> None:
         _fetch_body(AS_URL, "AS", Redirecting({}), discovery_module._monotonic() + 5.0, 5.0, _Connections())
     assert str(info.value) == "refused a redirect from AS (HTTP redirect)"
     assert info.value.__context__ is None
+
+
+class _OpenerBaseException(BaseException):
+    """Derives from BaseException only, as some libraries' cancellation exceptions do."""
+
+
+@pytest.mark.parametrize("where", ["discovery", "jwks_uri"])
+def test_a_base_exception_of_the_opener_is_wrapped_without_its_text_or_chain(where: str) -> None:
+    routes = good_routes()
+    targets = [AS_URL, OIDC_URL] if where == "discovery" else [METADATA["jwks_uri"]]
+    for target in targets:
+        routes[target] = _OpenerBaseException(f"{target} {SECRET_URL_TEXT}")
+    opener = FakeOpener(routes)
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=opener)
+    assert str(info.value).endswith(": _OpenerBaseException")
+    _assert_no_url_anywhere(info.value, "secret", "jwks.json")
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), SystemExit(3), GeneratorExit()], ids=lambda e: type(e).__name__)
+def test_an_interrupt_or_exit_raised_by_the_opener_goes_on_unwrapped(exc: BaseException) -> None:
+    routes = good_routes()
+    routes[AS_URL] = exc
+    opener = FakeOpener(routes)
+    with pytest.raises(type(exc)):
+        discover(ISSUER, opener=opener)
+    assert requested(opener) == [AS_URL]

@@ -477,9 +477,12 @@ def _fetch_body(
     except (_FetchRefused, _NotFound, _TimedOut):
         # Raised above, by this module: their text names the request only through ``shown``.
         raise
-    except Exception as exc:
+    except (KeyboardInterrupt, SystemExit, GeneratorExit):
+        # Requests to stop the program or a generator are not failures of the request: they go on as they are.
+        raise
+    except BaseException as exc:
         # Any failure of the opener or the read, whatever its class (an opener passed in may raise its own,
-        # a DiscoveryError included), becomes a DiscoveryError naming only the exception class, or only an
+        # a DiscoveryError included, or one that derives from BaseException only), becomes a DiscoveryError naming only the exception class, or only an
         # HTTP status that is a number: the exception's text and its attributes may carry the URL, its user
         # information or its host. The error is raised after this block, so it has no __context__ either.
         # Every request is given the time left as its socket timeout, so a socket timeout means the

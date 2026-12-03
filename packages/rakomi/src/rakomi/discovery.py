@@ -132,12 +132,13 @@ class Discovery:
         return str(self.metadata["jwks_uri"])
 
 
-_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Cn", "Co", "Zl", "Zp", "Cs"})
 
 
 def _escape_unsafe(char: str) -> str:
     """``char`` as ``\\uXXXX`` escapes (a surrogate pair above U+FFFF) when it is a control, format,
-    line or paragraph separator character or a lone surrogate; otherwise unchanged."""
+    unassigned (in this Python's Unicode tables), private-use, line or paragraph separator character or a
+    lone surrogate; otherwise unchanged."""
     if unicodedata.category(char) not in _ESCAPED_CATEGORIES:
         return char
     code = ord(char)
@@ -149,8 +150,9 @@ def _escape_unsafe(char: str) -> str:
 
 def _shown(value: str) -> str:
     """``value`` as it may appear in an error message: no user information, at most 80 characters, quoted,
-    and every character of the Unicode categories Cc, Cf, Zl and Zp (DEL, C1 controls, NEL, bidirectional
-    controls, U+2028, U+2029) and every lone surrogate escaped.
+    and every character of the Unicode categories Cc, Cf, Cn, Co, Zl and Zp (DEL, C1 controls, NEL,
+    bidirectional controls, unassigned and private-use code points, U+2028, U+2029) and every lone surrogate
+    escaped.
 
     Used for every value and member name taken from the caller or a fetched document."""
     scheme_end = value.find("://")

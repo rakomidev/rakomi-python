@@ -640,6 +640,10 @@ UNSAFE_CHARACTERS = {
     "\u2029": "\\u2029",  # PARAGRAPH SEPARATOR
     "\u200e": "\\u200e",  # LEFT-TO-RIGHT MARK
     "\U000e0001": "\\udb40\\udc01",  # LANGUAGE TAG
+    "\ue000": "\\ue000",  # private use (Co)
+    "\U000f0000": "\\udb80\\udc00",  # supplementary private use (Co)
+    "\u0378": "\\u0378",  # unassigned (Cn)
+    "\U000e0080": "\\udb40\\udc80",  # unassigned (Cn)
 }
 
 

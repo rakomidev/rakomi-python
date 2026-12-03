@@ -64,9 +64,10 @@ the server ends the request. At most 64 request threads run at once, those `disc
 included; over that, `discover` raises `DiscoveryError` without making a request.
 
 Any refusal raises `DiscoveryError`. When an `opener` you pass, or a response it returns, fails,
-the error names only the exception class (or an HTTP status that is a number), never its text, and
-carries no `__cause__` or `__context__`: that text could hold the URL or its host. `discover` does
-not verify tokens.
+the error names only the exception class (or an HTTP status from 100 to 999), never its text, and
+carries no `__cause__` or `__context__`: that text could hold the URL or its host. This holds for an
+exception that derives from `BaseException` only, too; `KeyboardInterrupt`, `SystemExit` and
+`GeneratorExit` go on unwrapped. `discover` does not verify tokens.
 
 ## Security
 

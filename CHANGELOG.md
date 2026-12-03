@@ -3,6 +3,27 @@
 Every distribution of this repository (`rakomi`, `rakomi-sdk`, `rakomi-cli`, `rakomi-mcp`) shares
 one version.
 
+## 0.2.5
+
+Security: fixes from the review of 0.2.4's discovery.
+
+- An interrupt (`KeyboardInterrupt`, a signal handler raising) that lands right after a request slot
+  is taken no longer leaves the slot taken: the object that gives the slot back now exists before
+  the slot is taken. Before, 64 such interrupts stopped every later discovery in the process.
+- An HTTP status (a response `status` or an `HTTPError` code from an `opener` you pass) is shown only
+  when it is an integer from 100 to 999. Before, a code of more than 4300 digits could not be turned
+  into text and raised a `ValueError` whose `__context__` was the opener's exception.
+- An exception from an `opener` you pass that derives from `BaseException` only (not `Exception`) is
+  wrapped like any other: a `DiscoveryError` naming only its class, with no `__cause__` or
+  `__context__`. Before, it went on as is, with its text. `KeyboardInterrupt`, `SystemExit` and
+  `GeneratorExit` still go on unwrapped.
+- Once the deadline has passed, discovery raises the timeout error and never moves on to the next URL,
+  also when a response came in late with an error status (404 included), a redirect or an answer from
+  another URL, or when the deadline passed while a body that cannot be read was checked. Before, such
+  a response on the first URL moved on, and on the last URL its own failure was raised. The same holds
+  for `jwks_uri`: a JWKS request that fails or a JWKS body that cannot be read once the deadline has
+  passed raises the timeout error, not the JWKS failure.
+
 ## 0.2.4
 
 Security: fixes from the review of 0.2.3's discovery.

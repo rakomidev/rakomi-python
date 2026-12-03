@@ -9,7 +9,7 @@ Python packages for [Rakomi](https://rakomi.com).
 | [`rakomi-cli`](packages/rakomi-cli) | The `rakomi-discover <issuer>` command |
 | [`rakomi-mcp`](packages/rakomi-mcp) | Early package for MCP integrations; it currently provides discovery only |
 
-All four are at version 0.1.1 and need Python 3.10 or later.
+All four are at version 0.2.0 and need Python 3.10 or later.
 
 ```python
 from rakomi import discover

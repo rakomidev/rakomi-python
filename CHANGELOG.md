@@ -13,6 +13,7 @@ Security: fixes from the review of 0.2.0's discovery.
   deadline. A caller's `opener` is bounded the same way.
 - A socket timeout (also wrapped in `URLError`) stops discovery as the deadline does; when it came
   just before the deadline it used to move on to the next URL.
+- Breaking: every key in the JWKS must carry a string `kty`, as in the other Rakomi SDKs.
 
 ## 0.2.0
 

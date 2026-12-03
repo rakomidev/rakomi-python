@@ -83,7 +83,8 @@ def test_refuses_bad_supported_list(value: object) -> None:
         discover(ISSUER, opener=FakeOpener(good_routes(metadata)))
 
 
-@pytest.mark.parametrize("jwks", [{}, {"keys": "x"}, {"keys": [1]}, {"keys": []}, [1]])
+@pytest.mark.parametrize("jwks", [{}, {"keys": "x"}, {"keys": [1]}, {"keys": []}, [1], {"keys": [{"kid": "k1"}]},
+                                  {"keys": [{"kty": "RSA"}, {"kty": None}]}, {"keys": [{"kty": 1}]}])
 def test_refuses_bad_jwks(jwks: object) -> None:
     with pytest.raises(DiscoveryError):
         discover(ISSUER, opener=FakeOpener(good_routes(jwks=jwks)))

@@ -387,6 +387,8 @@ def _validate_jwks(jwks: dict[str, Any]) -> None:
     keys = jwks.get("keys")
     if not isinstance(keys, list) or not keys or not all(isinstance(key, dict) for key in keys):
         raise DiscoveryError("JWKS must carry a non-empty 'keys' list of JSON objects")
+    if not all(isinstance(key.get("kty"), str) for key in keys):
+        raise DiscoveryError("every JWKS key must carry a string 'kty'")
 
 
 def discovery_urls(issuer: str) -> list[str]:

@@ -39,7 +39,7 @@ Options: `--timeout SECONDS` (the deadline of the whole discovery, default 10), 
   `grant_types_supported`, `response_modes_supported`, `token_endpoint_auth_methods_supported`,
   `code_challenge_methods_supported` and `claims_supported`, when present, are lists of strings.
 - The JWKS is a JSON object with a non-empty `keys` list of JSON objects, each
-  with a string `kty`.
+  with a string `kty` and no private or secret member (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`).
 - Redirects are not followed.
 - The whole call has one deadline (10 seconds by default, the `timeout` argument) and each
   document is limited to 1 MiB.

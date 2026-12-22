@@ -3,6 +3,12 @@
 Every distribution of this repository (`rakomi`, `rakomi-sdk`, `rakomi-cli`, `rakomi-mcp`) shares
 one version.
 
+## Unreleased
+
+Breaking: a JSON Web Key Set in which any key carries a private or secret member (`d`, `p`, `q`, `dp`, `dq`, `qi`,
+`oth` or `k`; RFC 7517 section 4, RFC 7518 sections 6.3.2 and 6.4) is refused with a `DiscoveryError`, the whole set,
+not just that key. Before, such a set was returned as it was.
+
 ## 0.2.5
 
 Security: fixes from the review of 0.2.4's discovery.

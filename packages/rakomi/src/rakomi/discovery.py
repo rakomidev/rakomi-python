@@ -617,10 +617,18 @@ def _validate_metadata(
                 raise DiscoveryError(f"{_shown(name)} must be a list of strings")
 
 
+PRIVATE_KEY_MEMBERS = ("d", "p", "q", "dp", "dq", "qi", "oth", "k")
+"""Members of a JSON Web Key that carry private or secret key material (RFC 7518, sections 6.3.2 and 6.4)."""
+
+
 def _validate_jwks(jwks: dict[str, Any]) -> None:
     keys = jwks.get("keys")
     if not isinstance(keys, list) or not keys or not all(isinstance(key, dict) for key in keys):
         raise DiscoveryError("JWKS must carry a non-empty 'keys' list of JSON objects")
+    for key in keys:
+        for member in PRIVATE_KEY_MEMBERS:
+            if member in key:
+                raise DiscoveryError(f"A key of the JSON Web Key Set carries the private member '{member}'.")
     if not all(isinstance(key.get("kty"), str) for key in keys):
         raise DiscoveryError("every JWKS key must carry a string 'kty'")
 
@@ -664,7 +672,8 @@ def discover(
     :data:`REQUIRED_AUTHORIZATION_SERVER_METADATA`, an OpenID Connect document those in
     :data:`REQUIRED_METADATA`; ``jwks_uri`` and every ``*_endpoint`` member must be an ``https`` URL
     without user information (``http`` only on a loopback host, when the issuer is on one too); the
-    fields in :data:`STRING_LIST_FIELDS` must be lists of strings. A body that starts as a JSON object
+    fields in :data:`STRING_LIST_FIELDS` must be lists of strings. The JWKS must carry a non-empty
+    ``keys`` list, and no key may carry a private or secret member (:data:`PRIVATE_KEY_MEMBERS`). A body that starts as a JSON object
     and nests more than 500 levels deep, or holds a ``\\u`` escape of an unpaired UTF-16 surrogate, stops
     discovery too, even when it is malformed; a body that is not UTF-8 moves on.
 

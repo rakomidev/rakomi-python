@@ -91,6 +91,20 @@ def test_refuses_bad_jwks(jwks: object) -> None:
         discover(ISSUER, opener=FakeOpener(good_routes(jwks=jwks)))
 
 
+def test_refuses_empty_keys_list() -> None:
+    with pytest.raises(DiscoveryError, match="non-empty 'keys'"):
+        discover(ISSUER, opener=FakeOpener(good_routes(jwks={"keys": []})))
+
+
+@pytest.mark.parametrize("member", ["d", "p", "q", "dp", "dq", "qi", "oth", "k"])
+def test_refuses_key_set_with_private_member(member: str) -> None:
+    """A key set that carries private key material (RFC 7517 section 4, RFC 7518 sections 6.3.2 and 6.4) is refused whole."""
+    jwks = {"keys": [{"kty": "RSA", "kid": "ok", "n": "AQAB", "e": "AQAB"},
+                     {"kty": "RSA", "kid": "bad", "n": "AQAB", "e": "AQAB", member: "AQAB"}]}
+    with pytest.raises(DiscoveryError, match=f"private member '{member}'"):
+        discover(ISSUER, opener=FakeOpener(good_routes(jwks=jwks)))
+
+
 @pytest.mark.parametrize("body", [b"not json", b"\xff\xfe", b"[1, 2]", b'"s"'])
 def test_refuses_non_object_metadata(body: bytes) -> None:
     routes = good_routes()

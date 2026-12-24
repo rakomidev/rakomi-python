@@ -8,7 +8,7 @@ import json
 import sys
 from typing import Optional, Sequence
 
-from rakomi import DiscoveryError, discover
+from rakomi import RakomiError, discover
 from rakomi.discovery import DEFAULT_TIMEOUT, Opener
 
 from rakomi_cli import __version__
@@ -43,7 +43,7 @@ def main(argv: Optional[Sequence[str]] = None, *, opener: Optional[Opener] = Non
     args = _parser().parse_args(argv)
     try:
         result = discover(args.issuer, timeout=args.timeout, opener=opener)
-    except DiscoveryError as exc:
+    except RakomiError as exc:
         print(f"rakomi-discover: {exc}", file=sys.stderr)
         return 1
     json.dump(dict(result.metadata), sys.stdout, indent=2, sort_keys=True)

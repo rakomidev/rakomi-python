@@ -1,18 +1,40 @@
 # rakomi-sdk
 
-Rakomi SDK for Python. It currently provides authorization server metadata discovery (RFC 8414 and OpenID
-Connect) of a [Rakomi](https://rakomi.com) issuer, using the client from the
-[`rakomi`](https://pypi.org/project/rakomi/) package. Python 3.10 or later.
+[Rakomi](https://rakomi.com) SDK for Python: sign users in with the authorization code flow and PKCE, refresh and
+revoke tokens, sign out, and verify access tokens in your API. It is the client of the
+[`rakomi`](https://pypi.org/project/rakomi/) package under the `rakomi_sdk` import name; that package's page
+describes every operation. Python 3.10 or later.
 
 ```sh
 pip install rakomi-sdk
 ```
 
 ```python
-from rakomi_sdk import discover
+import os
 
-result = discover("https://api.rakomi.com/t/tn_…")
-print(result.metadata["token_endpoint"])
+from rakomi_sdk import Client
+
+client = Client(
+    os.environ["RAKOMI_ISSUER"],  # e.g. https://api.rakomi.com/t/tn_…
+    client_id=os.environ["RAKOMI_CLIENT_ID"],
+    client_secret=os.environ["RAKOMI_CLIENT_SECRET"],  # leave out for a public client
+)
+
+# 1. Sign-in: redirect the browser, keep the three values on the server side.
+request = client.build_authorization_request("https://app.example.com/callback")
+session["rakomi"] = {"state": request.state, "nonce": request.nonce, "code_verifier": request.code_verifier}
+# redirect to request.url
+
+# 2. Callback: check it, then exchange the code. query_string is the query of the callback URL.
+stored = session.pop("rakomi")
+code = client.validate_callback(query_string, expected_state=stored["state"])
+tokens = client.exchange_code(
+    code,
+    code_verifier=stored["code_verifier"],
+    redirect_uri="https://app.example.com/callback",
+    nonce=stored["nonce"],
+)
+tokens.id_token_claims["sub"]  # the user
 ```
 
 The issuer is the one of the environment whose tokens you accept, exactly as its tokens carry it
@@ -37,7 +59,8 @@ platform, not of your tenant, and its keys never verify your tokens.
   `response_types_supported`; an OpenID Connect document also `subject_types_supported` and
   `id_token_signing_alg_values_supported`. None of them may be empty.
 - `jwks_uri` and every `*_endpoint` member are `https` URLs without user information (`http` only
-  on a loopback host, and only when the issuer is on one too). `response_types_supported`,
+  on a loopback host, and only when the issuer is on one too), and all of them except
+  `authorization_endpoint` and `end_session_endpoint` are on the issuer's origin (scheme, host, port). `response_types_supported`,
   `subject_types_supported`, `id_token_signing_alg_values_supported`, `scopes_supported`,
   `grant_types_supported`, `response_modes_supported`, `token_endpoint_auth_methods_supported`,
   `code_challenge_methods_supported` and `claims_supported`, when present, are lists of strings.
@@ -47,7 +70,8 @@ platform, not of your tenant, and its keys never verify your tokens.
 - The whole call has one deadline (10 seconds by default, the `timeout` argument) and each
   document is limited to 1 MiB.
 
-Any refusal raises `DiscoveryError`. `discover` does not verify tokens.
+A refused issuer or timeout raises `ConfigurationError`, before any request; any other refusal raises
+`DiscoveryError`. `discover` does not verify tokens; `Client.verify_access_token` does.
 
 ## Security
 

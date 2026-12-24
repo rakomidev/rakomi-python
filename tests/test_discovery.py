@@ -11,7 +11,7 @@ import pytest
 
 import rakomi.discovery as discovery_module
 from fake import AS_URL, ISSUER, JWKS, METADATA, OIDC_URL, FakeOpener, FakeResponse, good_routes
-from rakomi import Discovery, DiscoveryError, discover
+from rakomi import ConfigurationError, Discovery, DiscoveryError, discover
 from rakomi.discovery import MAX_DOCUMENT_BYTES, _RefuseRedirects, _default_opener, discovery_urls
 
 
@@ -41,9 +41,10 @@ def test_issuer_with_path_keeps_the_path() -> None:
 )
 def test_refuses_bad_issuer_without_any_request(issuer: str) -> None:
     opener = FakeOpener(good_routes())
-    with pytest.raises(DiscoveryError):
+    with pytest.raises(ConfigurationError) as info:
         discover(issuer, opener=opener)
     assert opener.requests == []
+    assert info.value.code == ("config/invalid_issuer" if issuer else "config/missing_issuer")
 
 
 def test_refuses_issuer_mismatch() -> None:
@@ -149,7 +150,7 @@ def test_transport_errors_become_discovery_errors(exc: BaseException) -> None:
 
 @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), True, "5"])
 def test_refuses_bad_timeout(timeout: object) -> None:
-    with pytest.raises(DiscoveryError, match="timeout"):
+    with pytest.raises(ConfigurationError, match="timeout"):
         discover(ISSUER, opener=FakeOpener(good_routes()), timeout=timeout)  # type: ignore[arg-type]
 
 
@@ -362,7 +363,7 @@ def test_mismatch_message_cuts_long_issuers_and_hides_user_information() -> None
 
 
 def test_issuer_error_does_not_show_user_information() -> None:
-    with pytest.raises(DiscoveryError) as info:
+    with pytest.raises(ConfigurationError) as info:
         discover("https://user:s3cret@issuer.example", opener=FakeOpener({}))
     assert "s3cret" not in str(info.value)
 
@@ -416,7 +417,7 @@ def test_default_opener_refuses_a_redirect_without_showing_its_target() -> None:
 ])
 def test_refuses_issuers_that_only_look_local(issuer: str) -> None:
     opener = FakeOpener({})
-    with pytest.raises(DiscoveryError):
+    with pytest.raises(ConfigurationError):
         discover(issuer, opener=opener)
     assert opener.requests == []
 
@@ -439,7 +440,7 @@ def test_accepts_plain_http_on_a_loopback_issuer(base: str) -> None:
     as_url = f"{base}/.well-known/oauth-authorization-server/t/tn_x"
     assert discovery_urls(issuer)[0] == as_url
     opener = FakeOpener({
-        as_url: (200, loopback_document(base, issuer, userinfo_endpoint="http://localhost:3000/userinfo")),
+        as_url: (200, loopback_document(base, issuer, end_session_endpoint="http://localhost:3000/logout")),
         f"{base}/.well-known/jwks.json": (200, JWKS),
     })
     assert discover(issuer, opener=opener).issuer == issuer
@@ -1330,7 +1331,7 @@ def test_a_redirect_code_outside_100_to_999_is_not_shown() -> None:
     class Redirecting(FakeOpener):
         def open(self, request, data=None, timeout=0):  # type: ignore[no-untyped-def]
             exc = _Redirected(301)
-            exc.code = 10**5000
+            exc.status = 10**5000
             raise exc
 
     with pytest.raises(DiscoveryError) as info:
@@ -1464,3 +1465,42 @@ def test_a_jwks_request_failing_after_the_deadline_is_the_timeout_error(clock: F
     with pytest.raises(DiscoveryError, match="timed out") as info:
         discover(ISSUER, opener=LateJwks(routes), timeout=5.0)
     assert info.value.__context__ is None
+
+
+@pytest.mark.parametrize("field", ["jwks_uri", "token_endpoint", "revocation_endpoint", "userinfo_endpoint",
+                                   "introspection_endpoint", "some_new_endpoint"])
+@pytest.mark.parametrize("url", ["https://cdn.example/x", "https://issuer.example:8443/x", "https://issuer.example:0/x"])
+def test_an_endpoint_this_package_talks_to_is_on_the_issuers_origin(field: str, url: str) -> None:
+    opener = FakeOpener(good_routes(dict(METADATA, **{field: url})))
+    with pytest.raises(DiscoveryError, match="origin") as info:
+        discover(ISSUER, opener=opener)
+    assert info.value.code == "discovery/invalid_document"
+    assert [request.full_url for request, _ in opener.requests] == [AS_URL, OIDC_URL]
+
+
+@pytest.mark.parametrize("field", ["authorization_endpoint", "end_session_endpoint"])
+def test_a_browser_endpoint_may_be_on_another_origin(field: str) -> None:
+    opener = FakeOpener(good_routes(dict(METADATA, **{field: "https://login.example/x"})))
+    assert discover(ISSUER, opener=opener).metadata[field] == "https://login.example/x"
+
+
+def test_the_default_port_and_the_host_case_name_the_same_origin() -> None:
+    opener = FakeOpener(good_routes(dict(METADATA, token_endpoint="https://ISSUER.example:443/token")))
+    assert discover(ISSUER, opener=opener).token_endpoint == "https://ISSUER.example:443/token"
+
+
+@pytest.mark.parametrize(
+    ("route", "code"),
+    [
+        ((200, dict(METADATA, issuer="https://other.example")), "discovery/issuer_mismatch"),
+        ((200, {"issuer": ISSUER}), "discovery/invalid_document"),
+        ((200, b"[]"), "discovery/invalid_document"),
+        ((200, b" " * (MAX_DOCUMENT_BYTES + 1)), "discovery/too_large"),
+        ((500, b""), "discovery/failed"),
+        (TimeoutError(), "discovery/timeout"),
+    ],
+)
+def test_refusals_have_their_code(route: Any, code: str) -> None:
+    with pytest.raises(DiscoveryError) as info:
+        discover(ISSUER, opener=FakeOpener({OIDC_URL: route}))
+    assert info.value.code == code

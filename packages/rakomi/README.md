@@ -22,9 +22,8 @@ client = Client(
 )
 ```
 
-Build one client per issuer and OAuth client and share it: it is safe to use from many threads, and it keeps the
-issuer's discovery document for 5 minutes and its keys for the `max-age` the issuer sends (at most 1 hour). Its calls
-block; from asyncio, run them with `asyncio.to_thread`.
+Build one client per issuer and OAuth client and share it: it is safe to use from many threads. Its calls block; from
+asyncio, run them with `asyncio.to_thread`.
 
 The issuer is the one of the environment whose tokens you accept, exactly as its tokens carry it
 in `iss`. There is no default: `https://api.rakomi.com` on its own is the issuer of the Rakomi
@@ -72,7 +71,8 @@ else. `redirect_uri` must have a shape a Rakomi client can register: `https`; `h
 `validate_callback(query, *, expected_state)` takes the callback's parameters (a mapping or the query string) and
 returns the code. It compares `state` in constant time, then `iss`: when the issuer advertises RFC 9207
 (`authorization_response_iss_parameter_supported`), a callback without `iss` is refused; an `iss` that is present is
-always compared (`oauth/issuer_mismatch`). An `error` parameter raises `OAuthError` with the code `oauth/<error>`,
+always compared (`oauth/issuer_mismatch`). A `code`, `state` or `iss` repeated in the query string is refused
+(`oauth/invalid_request`; RFC 6749 section 3.1). An `error` parameter raises `OAuthError` with the code `oauth/<error>`,
 for example `oauth/access_denied`.
 
 `exchange_code` verifies the ID token of the answer: its signature with the issuer's keys, `iss`, `aud` (your
@@ -97,6 +97,11 @@ token**; the old one is spent. An answer without a new refresh token is an error
   the session and sign the user in again. Never present that refresh token again.
 - A 503, 521 to 523, 429 or 408 raises `oauth/temporarily_unavailable` with `retry_after_seconds` (from
   `Retry-After`, at most 120). The token was not used; try again later.
+- `oauth/network_error` means the request was never sent (the issuer's name was not found, or no connection could be
+  made): the refresh token is still good. Keep the session and try again later. The same holds for a
+  `DiscoveryError`: the token endpoint was not known, so nothing was sent.
+- `oauth/invalid_token_response` or a `TokenError` means the answer could not be used: the old refresh token is spent and
+  the new one was given up. Sign the user in again.
 - `oauth/invalid_grant` means the refresh token is no longer valid: sign the user in again.
 
 ## Revoke and sign out
@@ -130,6 +135,7 @@ verified = client.verify_access_token(bearer_token, audience="https://api.exampl
 verified.user_id  # the user; None for a machine-to-machine token
 verified.client_id  # the client the token was issued to
 verified.is_m2m  # True for a machine-to-machine token
+verified.is_anonymous  # True for a guest
 verified.claims["tenant_id"]
 ```
 
@@ -143,11 +149,23 @@ is there must be a non-empty string (`token/missing_claims`), and two different 
 
 Verification accepts only RS256, PS256 and ES256 (never `none` or `HS*`). The key is chosen by `kid` from the
 issuer's own key set only (`jku`, `x5u`, `jwk` and `x5c` in the header are ignored), and the algorithm is the key's:
-a header naming another one is refused, and so is a header with `crit`. It checks `typ` (`at+jwt`), `iss` exactly,
+a header naming another one is refused, and so is a header with `crit`. An RSA key needs at least 2048 bits and an
+odd exponent of at least 65537. It checks `typ` (`at+jwt`), `iss` exactly,
 `aud`, `exp`, `nbf`, `iat` (at most 3660 seconds old), the required claims (`sub`, `tenant_id`, `jti`, plus `sid` and
 `email` for a user token; a guest token, `is_anonymous` true, has no `email`), `rkm_env`, and the issuer's
-`revocation_epoch`. Tokens bound to a DPoP key (`cnf.jkt`) are refused by this method. The keys are read again when
-their `max-age` has passed, and at most once per 30 seconds for an unknown `kid`.
+`revocation_epoch`. Tokens bound to a DPoP key (`cnf.jkt`) are refused by this method.
+
+## Caching, and an issuer that does not answer
+
+- The discovery document is kept for 5 minutes. Sign-in, refresh, revocation and logout need it: when it is older and
+  cannot be read again, they fail.
+- The key set is read again every 5 minutes, by one thread while the others use the keys kept, and at most once per
+  30 seconds for an unknown `kid` (`jwks/no_matching_key`, or `jwks/fetch_failed` while the last read is a failed
+  one). While the issuer does not answer, `verify_access_token` goes on with the keys kept
+  until their `max-age` has passed (at most 1 hour), with a warning of the `rakomi` logger; then it fails. In that
+  time a new `revocation_epoch` cannot arrive, so tokens it revokes are still accepted until then.
+- When a document that is needed cannot be read, every thread that waited for it gets that one failure, and so does
+  every call in the next 5 seconds; then the issuer is asked again.
 
 ## Errors
 
@@ -169,7 +187,9 @@ When the server answered, the error also has `status`, `error`, `error_descripti
 
 `Client(..., http=transport)` replaces the built-in transport. `transport(method, url, headers, body)` gets `"GET"`
 or `"POST"`, a URL, a mapping of headers and a string body (or `None`), and returns a `rakomi.Response` (`status`,
-`headers`, `body`) whatever the status, or raises when no answer arrives. It must verify TLS certificates, must not
+`headers`, `body`) whatever the status, or raises when no answer arrives: `rakomi.RequestNotSent` when the request
+was certainly not sent (a refresh is then `oauth/network_error` and its token is still good), any other exception when
+it may have been. It must verify TLS certificates, must not
 follow redirects (a followed one would send the code, the verifier or a token to another host) and must not send a
 request again on its own. The built-in transport allows 5 seconds to connect to the token and revocation endpoints,
 and reads at most 1 MiB.

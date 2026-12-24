@@ -18,6 +18,7 @@ from rakomi.errors import TokenError
 
 ALGORITHMS = frozenset({"RS256", "PS256", "ES256"})
 MIN_RSA_BITS = 2048
+MIN_RSA_EXPONENT = 65537  # NIST SP 800-56B Rev. 2, section 6.2
 _B64URL = re.compile(r"[A-Za-z0-9_-]*")
 
 PublicKey = Union[rsa.RSAPublicKey, ec.EllipticCurvePublicKey]
@@ -79,7 +80,8 @@ def decode(token: object) -> Decoded:
 
 def signing_key(jwk: dict[str, Any]) -> Optional[PublicKey]:
     """The public key of a JWK this package verifies with, or ``None``: ``use`` absent or "sig", an allowed ``alg``
-    and the key type of that alg (RSA of at least 2048 bits for RS256 and PS256, EC P-256 for ES256)."""
+    and the key type of that alg (RSA of at least 2048 bits with an odd exponent of at least 65537
+    for RS256 and PS256, EC P-256 for ES256)."""
     if jwk.get("use") not in (None, "sig"):
         return None
     alg = jwk.get("alg")
@@ -103,7 +105,7 @@ def _rsa_key(jwk: dict[str, Any]) -> Optional[PublicKey]:
     if jwk.get("kty") != "RSA":
         return None
     n, e = int.from_bytes(_member(jwk, "n"), "big"), int.from_bytes(_member(jwk, "e"), "big")
-    if n.bit_length() < MIN_RSA_BITS:
+    if n.bit_length() < MIN_RSA_BITS or e < MIN_RSA_EXPONENT or e % 2 == 0:
         return None
     return rsa.RSAPublicNumbers(e, n).public_key()
 

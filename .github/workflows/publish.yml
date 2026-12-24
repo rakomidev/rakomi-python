@@ -51,7 +51,7 @@ jobs:
           fi
 
       - name: Tests
-        run: uv run --no-project --with pytest --with cryptography pytest
+        run: uv run --no-project --with-requirements tests/requirements.txt pytest
 
       - name: Build
         env:
@@ -61,7 +61,7 @@ jobs:
       - name: Check the distribution
         env:
           DIST: ${{ matrix.dist }}
-        run: uvx twine check --strict "dist/${DIST}"/*
+        run: uvx twine@7.0.0 check --strict "dist/${DIST}"/*
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

@@ -51,7 +51,7 @@ jobs:
           fi
 
       - name: Tests
-        run: uv run --no-project --with pytest pytest
+        run: uv run --no-project --with pytest --with cryptography pytest
 
       - name: Build
         env:
@@ -111,5 +111,7 @@ jobs:
             echo "release ${TAG} already exists"
             exit 0
           fi
-          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG}" \
+          PRERELEASE=()
+          if [[ "${TAG}" == *-* ]]; then PRERELEASE=(--prerelease); fi
+          gh release create "${TAG}" "${PRERELEASE[@]}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG}" \
             --notes "Published to PyPI: rakomi, rakomi-sdk, rakomi-cli and rakomi-mcp ${TAG#v}."

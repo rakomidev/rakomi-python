@@ -38,7 +38,8 @@ platform, not of your tenant, and its keys never verify your tokens.
   `response_types_supported`; an OpenID Connect document also `subject_types_supported` and
   `id_token_signing_alg_values_supported`. None of them may be empty.
 - `jwks_uri` and every `*_endpoint` member are `https` URLs without user information (`http` only
-  on a loopback host, and only when the issuer is on one too). `response_types_supported`,
+  on a loopback host, and only when the issuer is on one too), and all of them except
+  `authorization_endpoint` and `end_session_endpoint` are on the issuer's origin (scheme, host, port). `response_types_supported`,
   `subject_types_supported`, `id_token_signing_alg_values_supported`, `scopes_supported`,
   `grant_types_supported`, `response_modes_supported`, `token_endpoint_auth_methods_supported`,
   `code_challenge_methods_supported` and `claims_supported`, when present, are lists of strings.
@@ -48,7 +49,8 @@ platform, not of your tenant, and its keys never verify your tokens.
 - The whole call has one deadline (10 seconds by default, the `timeout` argument) and each
   document is limited to 1 MiB.
 
-Any refusal raises `DiscoveryError`. `discover` does not verify tokens.
+A refused issuer or timeout raises `rakomi.ConfigurationError`, before any request; any other refusal
+raises `DiscoveryError`. `discover` does not verify tokens.
 
 ## Security
 

@@ -32,7 +32,7 @@ jobs:
           enable-cache: false
 
       - name: Tests
-        run: uv run --no-project --with pytest pytest
+        run: uv run --no-project --with pytest --with cryptography pytest
 
       - name: Build every distribution
         run: |

@@ -1,8 +1,45 @@
 # SPDX-License-Identifier: MIT
-"""Rakomi SDK for Python. It currently provides RFC 8414 and OpenID Connect discovery of a Rakomi issuer."""
+"""Rakomi SDK for Python: the client of the ``rakomi`` package under this import name."""
 
-from rakomi import Discovery, DiscoveryError, discover
+from rakomi import (
+    AuthorizationRequest,
+    Client,
+    ConfigurationError,
+    Discovery,
+    DiscoveryError,
+    EndSessionRequest,
+    OAuthError,
+    RakomiError,
+    RefreshOutcomeUnknownError,
+    Response,
+    StateMismatchError,
+    TokenError,
+    TokenSet,
+    Transport,
+    VerifiedAccessToken,
+    discover,
+    discovery_urls,
+)
 
-__all__ = ["Discovery", "DiscoveryError", "discover", "__version__"]
+__all__ = [
+    "AuthorizationRequest",
+    "Client",
+    "ConfigurationError",
+    "Discovery",
+    "DiscoveryError",
+    "EndSessionRequest",
+    "OAuthError",
+    "RakomiError",
+    "RefreshOutcomeUnknownError",
+    "Response",
+    "StateMismatchError",
+    "TokenError",
+    "TokenSet",
+    "Transport",
+    "VerifiedAccessToken",
+    "discover",
+    "discovery_urls",
+    "__version__",
+]
 
-__version__ = "0.2.5"
+__version__ = "0.3.0"

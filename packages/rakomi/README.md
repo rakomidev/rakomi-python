@@ -1,35 +1,193 @@
 # rakomi
 
-Authorization server metadata discovery (RFC 8414 and OpenID Connect) for
-[Rakomi](https://rakomi.com) issuers. Python 3.10 or later, no dependencies outside the standard
-library.
+Python client for [Rakomi](https://rakomi.com): sign users in with the authorization code flow and PKCE, exchange and
+refresh tokens, revoke them, build the logout URL, and verify access tokens in your API. Python 3.10 or later; the
+only dependency is [`cryptography`](https://pypi.org/project/cryptography/).
 
 ```sh
 pip install rakomi
 ```
 
+## Configure a client
+
 ```python
-from rakomi import DiscoveryError, discover
+import os
 
-try:
-    result = discover("https://api.rakomi.com/t/tn_…", timeout=5.0)
-except DiscoveryError as exc:
-    raise SystemExit(f"discovery failed: {exc}")
+from rakomi import Client
 
-print(result.issuer)
-print(result.metadata["authorization_endpoint"])
-print(result.jwks["keys"])
+client = Client(
+    os.environ["RAKOMI_ISSUER"],  # e.g. https://api.rakomi.com/t/tn_…
+    client_id=os.environ["RAKOMI_CLIENT_ID"],
+    client_secret=os.environ["RAKOMI_CLIENT_SECRET"],  # leave out for a public client
+)
 ```
+
+Build one client per issuer and OAuth client and share it: it is safe to use from many threads, and it keeps the
+issuer's discovery document for 5 minutes and its keys for the `max-age` the issuer sends (at most 1 hour). Its calls
+block; from asyncio, run them with `asyncio.to_thread`.
 
 The issuer is the one of the environment whose tokens you accept, exactly as its tokens carry it
 in `iss`. There is no default: `https://api.rakomi.com` on its own is the issuer of the Rakomi
 platform, not of your tenant, and its keys never verify your tokens.
 
-`discover` returns the issuer's metadata and the JSON Web Key Set at its `jwks_uri` as a
-`Discovery` (`metadata`, `jwks`). `discovery_urls(issuer)` lists the two metadata URLs in the order
-they are tried.
+| Option | Default | |
+|---|---|---|
+| `issuer` | none, required | An `https` URL without user information, query or fragment; plain `http` only for `localhost`, `127.0.0.1` or `[::1]`. Compared character for character, never normalised. |
+| `client_id` | none | Needed by every operation except `discover` and `verify_access_token`. |
+| `client_secret` | none | A confidential client. Without it the client is public and sends `client_id` in the body. |
+| `client_auth_method` | `"client_secret_basic"` | Or `"client_secret_post"`. Both need a secret. |
+| `timeout` | `10.0` | Seconds one token or revocation request, one discovery or one later read of the keys may take in all. A refresh request takes at most 6 seconds. |
+| `http` | built-in | Your own transport, see below. |
+| `clock` | `time.time` | A callable returning the current time in seconds. |
+| `clock_tolerance` | `30` | Seconds of clock skew accepted on `exp`, `nbf` and `iat`, kept within 0 to 120. |
 
-## What `discover` checks
+A missing or invalid option raises `ConfigurationError`, before any request.
+
+## Sign a user in
+
+```python
+# 1. Sign-in: redirect the browser, keep the three values on the server side.
+request = client.build_authorization_request("https://app.example.com/callback")
+session["rakomi"] = {"state": request.state, "nonce": request.nonce, "code_verifier": request.code_verifier}
+# redirect to request.url
+
+# 2. Callback: check it, then exchange the code. query_string is the query of the callback URL.
+stored = session.pop("rakomi")
+code = client.validate_callback(query_string, expected_state=stored["state"])
+tokens = client.exchange_code(
+    code,
+    code_verifier=stored["code_verifier"],
+    redirect_uri="https://app.example.com/callback",
+    nonce=stored["nonce"],
+)
+tokens.id_token_claims["sub"]  # the user
+```
+
+`build_authorization_request(redirect_uri, *, scope="openid profile email", extra=None)` returns `url`, `state`,
+`nonce` and `code_verifier`. The verifier, state and nonce are 32 random bytes each from `secrets`; the challenge is
+always S256. `extra` may set `prompt`, `login_hint`, `resource`, `ui_locales`, `max_age` and `acr_values`, nothing
+else. `redirect_uri` must have a shape a Rakomi client can register: `https`; `http` only on `127.0.0.1`, `[::1]` or
+`localhost`; or a reverse-DNS private-use scheme such as `com.example.app:/callback`; never a fragment or a `*`.
+
+`validate_callback(query, *, expected_state)` takes the callback's parameters (a mapping or the query string) and
+returns the code. It compares `state` in constant time, then `iss`: when the issuer advertises RFC 9207
+(`authorization_response_iss_parameter_supported`), a callback without `iss` is refused; an `iss` that is present is
+always compared (`oauth/issuer_mismatch`). An `error` parameter raises `OAuthError` with the code `oauth/<error>`,
+for example `oauth/access_denied`.
+
+`exchange_code` verifies the ID token of the answer: its signature with the issuer's keys, `iss`, `aud` (your
+`client_id`; a list must contain it and `azp` must be it), `exp`, `iat` and the `nonce` you stored.
+
+## Refresh tokens
+
+```python
+tokens = client.refresh_token(stored_refresh_token)
+save(tokens.refresh_token)  # first
+use(tokens.access_token)  # then
+```
+
+Rakomi rotates the refresh token on every use. **Store the new refresh token before you use the new access
+token**; the old one is spent. An answer without a new refresh token is an error (`oauth/invalid_token_response`).
+
+- Concurrent `refresh_token` calls with the same token and `scope` on one client send one request and all get its
+  result.
+- When the answer is lost (no response, or a 5xx other than 503 and 521 to 523, arriving within 8 seconds), the
+  request is sent once more at once; the server hands a rotation whose answer was lost to an identical retry. If
+  that retry does not settle it, the call raises `RefreshOutcomeUnknownError` (`auth/refresh_outcome_unknown`): end
+  the session and sign the user in again. Never present that refresh token again.
+- A 503, 521 to 523, 429 or 408 raises `oauth/temporarily_unavailable` with `retry_after_seconds` (from
+  `Retry-After`, at most 120). The token was not used; try again later.
+- `oauth/invalid_grant` means the refresh token is no longer valid: sign the user in again.
+
+## Revoke and sign out
+
+```python
+client.revoke_token(tokens.refresh_token)  # RFC 7009; succeeds for an unknown token too
+logout = client.build_end_session_url(
+    id_token_hint=tokens.id_token, post_logout_redirect_uri="https://app.example.com/bye"
+)
+session["logout_state"] = logout.state
+# redirect to logout.url
+```
+
+`build_end_session_url` does not request the logout URL. It returns the issuer's `end_session_endpoint` with
+`client_id`, `id_token_hint`, `post_logout_redirect_uri` and `ui_locales` when given, and a new `state`, which you
+compare with the one returned to `post_logout_redirect_uri`. An issuer without a revocation or end-session endpoint
+raises `config/unsupported_operation`.
+
+### Dropped answers
+
+When a token answer cannot be used (no access token, an unknown `token_type`, an `expires_in` that is not an
+integer, a refresh without a new refresh token, or an ID token that fails verification), the client revokes the
+tokens that answer carried before it raises (RFC 7009), so the session it started does not outlive the error: its
+refresh token, then, on a code exchange, its access token. A failed revocation is logged as a warning of the
+`rakomi` logger, without the token, and does not change the error.
+
+## Verify access tokens in your API
+
+```python
+verified = client.verify_access_token(bearer_token, audience="https://api.example.com")
+verified.user_id  # the user; None for a machine-to-machine token
+verified.client_id  # the client the token was issued to
+verified.is_m2m  # True for a machine-to-machine token
+verified.claims["tenant_id"]
+```
+
+- `audience`: the resource your API is known as; `aud` must be exactly that string.
+- Without `audience`, `aud` must be the Rakomi platform audience and `required_tenant_id` is mandatory.
+- `required_client_id` also pins the client the token was issued to.
+
+The client is the `client_id` claim (RFC 9068 section 2.2), else `azp` (OpenID Connect Core section 2). A claim that
+is there must be a non-empty string (`token/missing_claims`), and two different ones are refused
+(`token/client_id_conflict`). A machine-to-machine token must name its client.
+
+Verification accepts only RS256, PS256 and ES256 (never `none` or `HS*`). The key is chosen by `kid` from the
+issuer's own key set only (`jku`, `x5u`, `jwk` and `x5c` in the header are ignored), and the algorithm is the key's:
+a header naming another one is refused, and so is a header with `crit`. It checks `typ` (`at+jwt`), `iss` exactly,
+`aud`, `exp`, `nbf`, `iat` (at most 3660 seconds old), the required claims (`sub`, `tenant_id`, `jti`, plus `sid` and
+`email` for a user token; a guest token, `is_anonymous` true, has no `email`), `rkm_env`, and the issuer's
+`revocation_epoch`. Tokens bound to a DPoP key (`cnf.jkt`) are refused by this method. The keys are read again when
+their `max-age` has passed, and at most once per 30 seconds for an unknown `kid`.
+
+## Errors
+
+Every failure is a `RakomiError` with a stable `code`, which is what your code compares:
+
+| Class | Codes |
+|---|---|
+| `ConfigurationError` | `config/missing_issuer`, `config/invalid_issuer`, `config/missing_client_id`, `config/invalid_option`, `config/missing_pin`, `config/missing_nonce`, `config/unsupported_operation` |
+| `DiscoveryError` | `discovery/failed`, `discovery/issuer_mismatch`, `discovery/timeout`, `discovery/too_large`, `discovery/invalid_document` |
+| `StateMismatchError` | `state/mismatch` |
+| `OAuthError` | `oauth/<error>` as the server sent it (an unknown one as `oauth/server_error`), `oauth/issuer_mismatch`, `oauth/invalid_token_response`, `oauth/network_error`, `oauth/temporarily_unavailable` |
+| `RefreshOutcomeUnknownError` | `auth/refresh_outcome_unknown` |
+| `TokenError` | `token/malformed`, `token/invalid_algorithm`, `token/invalid_signature`, `token/invalid_issuer`, `token/invalid_audience`, `token/invalid_type`, `token/expired`, `token/not_yet_valid`, `token/missing_claims`, `token/revoked`, `token/tenant_mismatch`, `token/client_mismatch`, `token/client_id_conflict`, `token/invalid_nonce`, `token/invalid_dpop_proof`, `jwks/fetch_failed`, `jwks/no_matching_key`, `auth/environment_mismatch` |
+
+When the server answered, the error also has `status`, `error`, `error_description`, `request_id` and
+`retry_after_seconds`. Messages never contain the client secret, a code, a PKCE verifier or a token.
+
+## Your own transport
+
+`Client(..., http=transport)` replaces the built-in transport. `transport(method, url, headers, body)` gets `"GET"`
+or `"POST"`, a URL, a mapping of headers and a string body (or `None`), and returns a `rakomi.Response` (`status`,
+`headers`, `body`) whatever the status, or raises when no answer arrives. It must verify TLS certificates, must not
+follow redirects (a followed one would send the code, the verifier or a token to another host) and must not send a
+request again on its own. The built-in transport allows 5 seconds to connect to the token and revocation endpoints,
+and reads at most 1 MiB.
+
+## Discovery
+
+```python
+from rakomi import discover
+
+result = discover("https://api.rakomi.com/t/tn_…", timeout=5.0)
+print(result.issuer, result.token_endpoint)
+print(result.jwks["keys"])
+```
+
+`discover`, and `client.discover()`, return the issuer's metadata and the JSON Web Key Set at its `jwks_uri` as a
+`Discovery` (`metadata`, `jwks`). `discovery_urls(issuer)` lists the two metadata URLs in the order they are tried.
+
+### What `discover` checks
 
 - The issuer is an `https` URL without user information, query or fragment. Plain `http` is
   accepted only for `localhost`, `127.0.0.1` and `[::1]`, for local development.
@@ -47,7 +205,8 @@ they are tried.
   `response_types_supported`; an OpenID Connect document also `subject_types_supported` and
   `id_token_signing_alg_values_supported`. None of them may be empty.
 - `jwks_uri` and every `*_endpoint` member are `https` URLs without user information (`http` only
-  on a loopback host, and only when the issuer is on one too). `response_types_supported`,
+  on a loopback host, and only when the issuer is on one too), and all of them except
+  `authorization_endpoint` and `end_session_endpoint` are on the issuer's origin (scheme, host, port). `response_types_supported`,
   `subject_types_supported`, `id_token_signing_alg_values_supported`, `scopes_supported`,
   `grant_types_supported`, `response_modes_supported`, `token_endpoint_auth_methods_supported`,
   `code_challenge_methods_supported` and `claims_supported`, when present, are lists of strings.
@@ -63,7 +222,8 @@ that does not build on urllib's HTTP handlers is not shut down: its thread and s
 the server ends the request. At most 64 request threads run at once, those `discover` gave up on
 included; over that, `discover` raises `DiscoveryError` without making a request.
 
-Any refusal raises `DiscoveryError`. When an `opener` you pass, or a response it returns, fails,
+A refused issuer or timeout raises `ConfigurationError`, before any request; any other refusal raises
+`DiscoveryError`. When an `opener` you pass, or a response it returns, fails,
 the error names only the exception class (or an HTTP status from 100 to 999), never its text, and
 carries no `__cause__` or `__context__`: that text could hold the URL or its host. This holds for an
 exception that derives from `BaseException` only, too; `KeyboardInterrupt`, `SystemExit` and

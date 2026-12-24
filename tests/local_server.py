@@ -33,6 +33,7 @@ class LocalServer:
     def __init__(self) -> None:
         self.routes: dict[str, Route] = {}
         self.requested: list[str] = []
+        self.posted: list[tuple[str, dict[str, str], str]] = []
         self.stop = threading.Event()
         server = self
 
@@ -46,6 +47,11 @@ class LocalServer:
                     answer(404, b"")(self)
                 else:
                     route(self)
+
+            def do_POST(self) -> None:  # noqa: N802
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+                server.posted.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+                self.do_GET()
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 pass

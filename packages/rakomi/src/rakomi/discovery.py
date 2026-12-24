@@ -17,6 +17,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Protocol, TypeVar
 
+from rakomi.errors import ConfigurationError, DiscoveryError
+
 __all__ = [
     "Discovery",
     "DiscoveryError",
@@ -94,16 +96,14 @@ _monotonic = time.monotonic
 _T = TypeVar("_T")
 
 
-class DiscoveryError(Exception):
-    """Discovery failed: the issuer, the transport or a fetched document was refused."""
-
-
 class _NotFound(DiscoveryError):
     """The document does not exist (HTTP 404)."""
 
 
 class _TimedOut(DiscoveryError):
     """The deadline of the discovery call passed."""
+
+    default_code = "discovery/timeout"
 
 
 class _Overloaded(DiscoveryError):
@@ -118,6 +118,12 @@ class _FetchRefused(DiscoveryError):
 class _ObjectRefused(DiscoveryError):
     """A JSON object was received but cannot be used; discovery stops rather than trying the next URL."""
 
+    default_code = "discovery/invalid_document"
+
+
+def _invalid(message: str) -> DiscoveryError:
+    return DiscoveryError(message, code="discovery/invalid_document")
+
 
 class Opener(Protocol):
     """Anything with the ``open`` method of :class:`urllib.request.OpenerDirector`."""
@@ -131,14 +137,52 @@ class Discovery:
 
     metadata: Mapping[str, Any]
     jwks: Mapping[str, Any]
+    jwks_max_age: Optional[int] = None
+    """The ``max-age`` in seconds of the key set's ``Cache-Control`` header, ``None`` when it has none."""
 
     @property
     def issuer(self) -> str:
         return str(self.metadata["issuer"])
 
     @property
+    def authorization_endpoint(self) -> str:
+        return str(self.metadata["authorization_endpoint"])
+
+    @property
+    def token_endpoint(self) -> str:
+        return str(self.metadata["token_endpoint"])
+
+    @property
     def jwks_uri(self) -> str:
         return str(self.metadata["jwks_uri"])
+
+    @property
+    def revocation_endpoint(self) -> Optional[str]:
+        return self.metadata.get("revocation_endpoint")
+
+    @property
+    def end_session_endpoint(self) -> Optional[str]:
+        return self.metadata.get("end_session_endpoint")
+
+    @property
+    def userinfo_endpoint(self) -> Optional[str]:
+        return self.metadata.get("userinfo_endpoint")
+
+    @property
+    def authorization_response_iss_parameter_supported(self) -> bool:
+        """True when the issuer sends ``iss`` with every authorization response (RFC 9207)."""
+        return self.metadata.get("authorization_response_iss_parameter_supported") is True
+
+    @property
+    def code_challenge_methods_supported(self) -> Optional[list[str]]:
+        return self.metadata.get("code_challenge_methods_supported")
+
+    @property
+    def revocation_epoch(self) -> Optional[int]:
+        """The positive integer the key set names as ``revocation_epoch``, or ``None``: tokens issued before it, once
+        it is in the past, are revoked."""
+        epoch = self.jwks.get("revocation_epoch")
+        return epoch if type(epoch) is int and epoch > 0 else None
 
 
 _ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Cn", "Co", "Zl", "Zp", "Cs"})
@@ -178,34 +222,43 @@ def _shown(value: str) -> str:
 
 
 def _split_url(value: object, what: str, *, issuer: bool) -> tuple[str, str, str, str]:
-    """Checks the form of an absolute http(s) URL on the raw string; returns (scheme, authority, host, rest)."""
+    """Checks the form of an absolute http(s) URL on the raw string; returns (scheme, authority, host, rest).
+
+    A refused issuer is the caller's :class:`ConfigurationError`, a refused URL of a document a
+    :class:`DiscoveryError`."""
+
+    def refused(reason: str) -> Exception:
+        if issuer:
+            return ConfigurationError(f"{what} {reason}", code="config/invalid_issuer")
+        return _invalid(f"{what} {reason}")
+
     if not isinstance(value, str) or not value:
-        raise DiscoveryError(f"{what} must be a non-empty string")
+        raise refused("must be a non-empty string")
     if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in value):
-        raise DiscoveryError(f"{what} must not contain whitespace or control characters")
+        raise refused("must not contain whitespace or control characters")
     if issuer and ("?" in value or "#" in value):
-        raise DiscoveryError(f"{what} must not have a query or fragment")
+        raise refused("must not have a query or fragment")
     if value[:8].lower() == "https://":
         scheme, rest = "https", value[8:]
     elif value[:7].lower() == "http://":
         scheme, rest = "http", value[7:]
     else:
-        raise DiscoveryError(f"{what} must be an https URL")
+        raise refused("must be an https URL")
     ends = [i for i in (rest.find(c) for c in "/?#") if i != -1]
     end = min(ends) if ends else len(rest)
     authority, rest = rest[:end], rest[end:]
     if "@" in authority:
-        raise DiscoveryError(f"{what} must not carry user information")
+        raise refused("must not carry user information")
     if "\\" in authority:
-        raise DiscoveryError(f"{what} has an invalid host")
+        raise refused("has an invalid host")
     host = authority
     colon = authority.rfind(":")
     if colon != -1 and authority[colon + 1 :] and set(authority[colon + 1 :]) <= _DIGITS:
         host = authority[:colon]
     if not host:
-        raise DiscoveryError(f"{what} has no host")
+        raise refused("has no host")
     if ":" in host and not (host.startswith("[") and host.endswith("]")):
-        raise DiscoveryError(f"{what} has an invalid host")
+        raise refused("has an invalid host")
     # Raised after the except block: the parser's exception (which may quote the value) is not kept as
     # the error's __context__.
     parts = None
@@ -215,9 +268,9 @@ def _split_url(value: object, what: str, *, issuer: bool) -> tuple[str, str, str
     except ValueError:
         parts = None
     if parts is None:
-        raise DiscoveryError(f"{what} is not a valid URL")
+        raise refused("is not a valid URL")
     if not parts.hostname:
-        raise DiscoveryError(f"{what} has no host")
+        raise refused("has no host")
     return scheme, authority, host, rest
 
 
@@ -227,25 +280,32 @@ def _is_loopback(host: str) -> bool:
 
 def _check_issuer(issuer: object) -> bool:
     """Checks the issuer passed in; returns whether it is on a loopback host."""
+    if issuer is None or (isinstance(issuer, str) and not issuer.strip()):
+        raise ConfigurationError(
+            "issuer is required and has no default: pass the issuer of the environment whose tokens you accept, "
+            "the exact iss value they carry (e.g. https://api.rakomi.com/t/tn_…)",
+            code="config/missing_issuer",
+        )
     scheme, _, host, _ = _split_url(issuer, "issuer", issuer=True)
     loopback = _is_loopback(host)
     if scheme == "http" and not loopback:
-        raise DiscoveryError("issuer must be an https URL (http only for localhost, 127.0.0.1 or [::1])")
+        raise ConfigurationError(
+            "issuer must be an https URL (http only for localhost, 127.0.0.1 or [::1])", code="config/invalid_issuer"
+        )
     return loopback
 
 
 def _check_document_url(value: object, what: str, issuer_loopback: bool) -> None:
     scheme, _, host, _ = _split_url(value, what, issuer=False)
     if scheme == "http" and not (issuer_loopback and _is_loopback(host)):
-        raise DiscoveryError(f"{what} must be an https URL")
+        raise _invalid(f"{what} must be an https URL")
 
 
 class _Redirected(DiscoveryError):
     """A response redirected; the fetch names the URL it asked for (or only the field it came from)."""
 
-    def __init__(self, code: int) -> None:
-        super().__init__(f"refused a redirect (HTTP {code})")
-        self.code = code
+    def __init__(self, status: int) -> None:
+        super().__init__(f"refused a redirect (HTTP {status})", status=status)
 
 
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
@@ -256,7 +316,8 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
 class _Connections:
     """The connections one fetch opens, so the caller can close them when the deadline passes."""
 
-    def __init__(self) -> None:
+    def __init__(self, connect_timeout: Optional[float] = None) -> None:
+        self._connect_timeout = connect_timeout
         self._lock = threading.Lock()
         self._open: list[http.client.HTTPConnection] = []
         self._aborted = False
@@ -268,7 +329,16 @@ class _Connections:
             # No connection starts once the deadline has passed. Name resolution cannot be interrupted;
             # a connection that completes after the deadline is closed at once instead of being used.
             self._raise_if_aborted(connection)
-            connect()
+            timeout, limit = connection.timeout, self._connect_timeout
+            if limit is not None and isinstance(timeout, (int, float)) and limit < timeout:
+                # Connecting (TLS included) has its own, shorter limit; reads and writes keep the request's.
+                connection.timeout = limit
+                connect()
+                connection.timeout = timeout
+                if connection.sock is not None:
+                    connection.sock.settimeout(timeout)
+            else:
+                connect()
             self._raise_if_aborted(connection)
 
         connection.connect = connect_unless_aborted  # type: ignore[method-assign]
@@ -442,7 +512,7 @@ def _read_bounded(response: Any, shown: str, deadline: float, timeout: float) ->
             return b"".join(chunks)
         size += len(chunk)
         if size > MAX_DOCUMENT_BYTES:
-            raise _FetchRefused(f"{shown} returned more than {MAX_DOCUMENT_BYTES} bytes")
+            raise _FetchRefused(f"{shown} returned more than {MAX_DOCUMENT_BYTES} bytes", code="discovery/too_large")
         chunks.append(chunk)
 
 
@@ -452,9 +522,20 @@ def _http_status(value: object) -> Optional[int]:
     return value if type(value) is int and 100 <= value <= 999 else None
 
 
+_MAX_AGE = re.compile(r"(?:^|[,\s])max-age=([0-9]{1,10})(?:$|[,\s;])", re.I)
+
+
+def _max_age(headers: Any) -> Optional[int]:
+    """The ``max-age`` directive of the Cache-Control header, in seconds, or ``None``."""
+    value = headers.get("Cache-Control") if headers is not None else None
+    match = _MAX_AGE.search(value) if isinstance(value, str) else None
+    return int(match.group(1)) if match else None
+
+
 def _fetch_body(
     url: str, shown: str, opener: Opener, deadline: float, timeout: float, connections: _Connections
-) -> bytes:
+) -> tuple[bytes, Optional[int]]:
+    """The body of a GET answered HTTP 200 and the max-age of its Cache-Control header."""
     left = _time_left(deadline, timeout)
     request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     request._rakomi_connections = connections  # type: ignore[attr-defined]
@@ -473,9 +554,10 @@ def _fetch_body(
                 raise _FetchRefused(f"{shown} answered HTTP {status}")
             if response.geturl() != url:
                 raise _FetchRefused(f"{shown} was answered from another URL; redirects are refused")
-            return _read_bounded(response, shown, deadline, timeout)
+            max_age = _max_age(getattr(response, "headers", None))
+            return _read_bounded(response, shown, deadline, timeout), max_age
     except _Redirected as exc:
-        redirect = _http_status(exc.code) or "redirect"
+        redirect = _http_status(exc.status) or "redirect"
         if deadline - _monotonic() <= 0:
             failure = _TimedOut(f"discovery timed out after {timeout:g} s")  # a deadline never moves on
         else:
@@ -553,10 +635,12 @@ def _refusal(text: str) -> Optional[str]:
             depth = max(0, depth - 1)
 
 
-def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: float) -> dict[str, Any]:
-    """Fetches one JSON object; ``shown`` names it in error messages (never a URL read from a document)."""
+def _fetch_json(
+    url: str, shown: str, opener: Opener, deadline: float, timeout: float
+) -> tuple[dict[str, Any], Optional[int]]:
+    """Fetches one JSON object and its max-age; ``shown`` names it in error messages (never a URL read from a document)."""
     connections = _Connections()
-    body = _within_deadline(
+    body, max_age = _within_deadline(
         lambda: _fetch_body(url, shown, opener, deadline, timeout, connections), connections, deadline, timeout
     )
     # Every error below is raised outside the except blocks: an exception of the decoder or the parser
@@ -567,7 +651,7 @@ def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: 
     except UnicodeDecodeError:
         pass
     if text is None:
-        raise DiscoveryError(f"{shown} did not return valid JSON")
+        raise _invalid(f"{shown} did not return valid JSON")
     starts_as_object = text.lstrip(" \t\n\r").startswith("{")
     refusal = _refusal(text)
     if refusal is not None:
@@ -575,7 +659,7 @@ def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: 
         # malformed or not, as in every Rakomi SDK. Any other root moves on like other invalid JSON.
         if starts_as_object:
             raise _ObjectRefused(f"{shown} returned a JSON object {refusal}")
-        raise DiscoveryError(f"{shown} did not return valid JSON")
+        raise _invalid(f"{shown} did not return valid JSON")
     document: Any = None
     failure: Optional[DiscoveryError] = None
     try:
@@ -586,35 +670,51 @@ def _fetch_json(url: str, shown: str, opener: Opener, deadline: float, timeout: 
         if starts_as_object:
             failure = _ObjectRefused(f"{shown} returned a JSON object nested too deep")
         else:
-            failure = DiscoveryError(f"{shown} did not return valid JSON")
+            failure = _invalid(f"{shown} did not return valid JSON")
     except ValueError:
-        failure = DiscoveryError(f"{shown} did not return valid JSON")
+        failure = _invalid(f"{shown} did not return valid JSON")
     if failure is not None:
         raise failure
     if not isinstance(document, dict):
-        raise DiscoveryError(f"{shown} did not return a JSON object")
-    return document
+        raise _invalid(f"{shown} did not return a JSON object")
+    return document, max_age
+
+
+BROWSER_ENDPOINTS = frozenset({"authorization_endpoint", "end_session_endpoint"})
+"""Endpoints the browser is sent to. ``jwks_uri`` and every other endpoint, which this package may send a
+credential, a code or a token to, must be on the issuer's origin (scheme, host, port)."""
+
+
+def _origin(url: str) -> tuple[str, Optional[str], Optional[int]]:
+    parts = urllib.parse.urlsplit(url)
+    port = parts.port if parts.port is not None else {"https": 443, "http": 80}.get(parts.scheme)
+    return parts.scheme, parts.hostname, port
 
 
 def _validate_metadata(
     metadata: dict[str, Any], issuer: str, issuer_loopback: bool, required: tuple[str, ...]
 ) -> None:
     if "issuer" not in metadata:
-        raise DiscoveryError("provider metadata is missing: issuer")
+        raise _invalid("provider metadata is missing: issuer")
     named = metadata["issuer"]
     if not isinstance(named, str):
-        raise DiscoveryError("provider metadata member issuer is not a string")
+        raise _invalid("provider metadata member issuer is not a string")
     if named != issuer:
-        raise DiscoveryError(f"provider metadata names issuer {_shown(named)}, expected {_shown(issuer)}")
+        raise DiscoveryError(
+            f"provider metadata names issuer {_shown(named)}, expected {_shown(issuer)}",
+            code="discovery/issuer_mismatch",
+        )
     missing = [name for name in required if name not in metadata or metadata[name] in ("", [])]
     if missing:
-        raise DiscoveryError(f"provider metadata is missing: {', '.join(missing)}")
+        raise _invalid(f"provider metadata is missing: {', '.join(missing)}")
     for name, value in metadata.items():
         if name == "jwks_uri" or name.endswith("_endpoint"):
             _check_document_url(value, _shown(name), issuer_loopback)
+            if name not in BROWSER_ENDPOINTS and _origin(value) != _origin(issuer):
+                raise _invalid(f"{_shown(name)} is not on the origin of the issuer")
         elif name in STRING_LIST_FIELDS:
             if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-                raise DiscoveryError(f"{_shown(name)} must be a list of strings")
+                raise _invalid(f"{_shown(name)} must be a list of strings")
 
 
 PRIVATE_KEY_MEMBERS = ("d", "p", "q", "dp", "dq", "qi", "oth", "k")
@@ -624,13 +724,13 @@ PRIVATE_KEY_MEMBERS = ("d", "p", "q", "dp", "dq", "qi", "oth", "k")
 def _validate_jwks(jwks: dict[str, Any]) -> None:
     keys = jwks.get("keys")
     if not isinstance(keys, list) or not keys or not all(isinstance(key, dict) for key in keys):
-        raise DiscoveryError("JWKS must carry a non-empty 'keys' list of JSON objects")
+        raise _invalid("JWKS must carry a non-empty 'keys' list of JSON objects")
     for key in keys:
         for member in PRIVATE_KEY_MEMBERS:
             if member in key:
-                raise DiscoveryError(f"A key of the JSON Web Key Set carries the private member '{member}'.")
+                raise _invalid(f"A key of the JSON Web Key Set carries the private member '{member}'.")
     if not all(isinstance(key.get("kty"), str) for key in keys):
-        raise DiscoveryError("every JWKS key must carry a string 'kty'")
+        raise _invalid("every JWKS key must carry a string 'kty'")
 
 
 def discovery_urls(issuer: str) -> list[str]:
@@ -647,6 +747,35 @@ def discovery_urls(issuer: str) -> list[str]:
     origin = f"{issuer[: len(scheme)]}://{authority}"
     path = path.rstrip("/")
     return [origin + AUTHORIZATION_SERVER_WELL_KNOWN_PATH + path, origin + path + WELL_KNOWN_PATH]
+
+
+def _checked_timeout(timeout: object) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ConfigurationError("timeout must be a positive number of seconds")
+    return timeout
+
+
+def _fetch_jwks(url: str, opener: Opener, deadline: float, timeout: float) -> tuple[dict[str, Any], Optional[int]]:
+    """Fetches and checks a key set; returns it and its max-age."""
+    failure: DiscoveryError
+    try:
+        jwks, max_age = _fetch_json(url, "jwks_uri", opener, deadline, timeout)
+    except (_TimedOut, _Overloaded, _ObjectRefused):
+        raise
+    except DiscoveryError as exc:
+        failure = exc
+    else:
+        _validate_jwks(jwks)
+        return jwks, max_age
+    # A JWKS that could not be read after the deadline passed (while its body was checked, say) is the
+    # timeout, as for the discovery URLs. Checked here, outside the except blocks: no __context__.
+    _time_left(deadline, timeout)
+    raise failure
 
 
 def discover(
@@ -671,7 +800,8 @@ def discover(
     next URL: its ``issuer`` must be exactly ``issuer``; RFC 8414 metadata must carry the fields in
     :data:`REQUIRED_AUTHORIZATION_SERVER_METADATA`, an OpenID Connect document those in
     :data:`REQUIRED_METADATA`; ``jwks_uri`` and every ``*_endpoint`` member must be an ``https`` URL
-    without user information (``http`` only on a loopback host, when the issuer is on one too); the
+    without user information (``http`` only on a loopback host, when the issuer is on one too), and on
+    the issuer's origin except those in :data:`BROWSER_ENDPOINTS`; the
     fields in :data:`STRING_LIST_FIELDS` must be lists of strings. The JWKS must carry a non-empty
     ``keys`` list, and no key may carry a private or secret member (:data:`PRIVATE_KEY_MEMBERS`). A body that starts as a JSON object
     and nests more than 500 levels deep, or holds a ``\\u`` escape of an unpaired UTF-16 surrogate, stops
@@ -689,16 +819,11 @@ def discover(
     its socket) until the server ends the request. At most 64 request threads run at once; over that,
     discovery stops with :class:`DiscoveryError`.
 
-    Raises :class:`DiscoveryError` on any refusal.
+    Raises :class:`ConfigurationError` for a refused ``issuer`` or ``timeout``, before any request, and
+    :class:`DiscoveryError` on any other refusal.
     """
     issuer_loopback = _check_issuer(issuer)
-    if (
-        isinstance(timeout, bool)
-        or not isinstance(timeout, (int, float))
-        or not math.isfinite(timeout)
-        or timeout <= 0
-    ):
-        raise DiscoveryError("timeout must be a positive number of seconds")
+    timeout = _checked_timeout(timeout)
     deadline = _monotonic() + timeout
     opener = opener if opener is not None else _default_opener()
 
@@ -707,7 +832,7 @@ def discover(
     for url, required in ((as_url, REQUIRED_AUTHORIZATION_SERVER_METADATA), (oidc_url, REQUIRED_METADATA)):
         metadata: Optional[dict[str, Any]] = None
         try:
-            metadata = _fetch_json(url, _shown(url), opener, deadline, timeout)
+            metadata, _ = _fetch_json(url, _shown(url), opener, deadline, timeout)
         except (_TimedOut, _Overloaded, _ObjectRefused):
             raise
         except _NotFound:
@@ -724,19 +849,5 @@ def discover(
         break
     else:
         raise last_error or DiscoveryError(f"no discovery document found for {_shown(issuer)}")
-    jwks: Optional[dict[str, Any]] = None
-    failure: Optional[DiscoveryError] = None
-    try:
-        jwks = _fetch_json(metadata["jwks_uri"], "jwks_uri", opener, deadline, timeout)
-    except (_TimedOut, _Overloaded, _ObjectRefused):
-        raise
-    except DiscoveryError as exc:
-        failure = exc
-    if failure is not None:
-        # A JWKS that could not be read after the deadline passed (while its body was checked, say) is the
-        # timeout, as for the discovery URLs. Checked here, outside the except blocks: no __context__.
-        _time_left(deadline, timeout)
-        raise failure
-    assert jwks is not None
-    _validate_jwks(jwks)
-    return Discovery(metadata=metadata, jwks=jwks)
+    jwks, max_age = _fetch_jwks(metadata["jwks_uri"], opener, deadline, timeout)
+    return Discovery(metadata=metadata, jwks=jwks, jwks_max_age=max_age)

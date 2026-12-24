@@ -13,7 +13,7 @@ from rakomi.errors import (
     StateMismatchError,
     TokenError,
 )
-from rakomi.transport import Response, Transport
+from rakomi.transport import RequestNotSent, Response, Transport
 
 __all__ = [
     "AuthorizationRequest",
@@ -25,6 +25,7 @@ __all__ = [
     "OAuthError",
     "RakomiError",
     "RefreshOutcomeUnknownError",
+    "RequestNotSent",
     "Response",
     "StateMismatchError",
     "TokenError",

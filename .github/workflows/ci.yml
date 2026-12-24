@@ -32,7 +32,7 @@ jobs:
           enable-cache: false
 
       - name: Tests
-        run: uv run --no-project --with pytest --with cryptography pytest
+        run: uv run --no-project --with-requirements tests/requirements.txt pytest
 
       - name: Build every distribution
         run: |
@@ -42,4 +42,4 @@ jobs:
           done
 
       - name: Check the distributions
-        run: uvx twine check --strict dist/*
+        run: uvx twine@7.0.0 check --strict dist/*

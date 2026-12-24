@@ -321,6 +321,9 @@ class _Connections:
         self._lock = threading.Lock()
         self._open: list[http.client.HTTPConnection] = []
         self._aborted = False
+        self.started = False
+        """True once a connection was ready (TLS included) for a request to leave on it. Never becomes true after
+        :meth:`abort`."""
 
     def track(self, connection: http.client.HTTPConnection) -> None:
         connect = connection.connect
@@ -339,15 +342,17 @@ class _Connections:
                     connection.sock.settimeout(timeout)
             else:
                 connect()
-            self._raise_if_aborted(connection)
+            self._raise_if_aborted(connection, start=True)
 
         connection.connect = connect_unless_aborted  # type: ignore[method-assign]
         with self._lock:
             self._open.append(connection)
 
-    def _raise_if_aborted(self, connection: http.client.HTTPConnection) -> None:
+    def _raise_if_aborted(self, connection: http.client.HTTPConnection, start: bool = False) -> None:
         with self._lock:
             aborted = self._aborted
+            if start and not aborted:
+                self.started = True
         if aborted:
             connection.close()
             raise OSError("discovery deadline passed")

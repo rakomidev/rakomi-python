@@ -14,6 +14,12 @@ The full sign-in flow: `rakomi.Client`, also exported by `rakomi_sdk`.
   `auth/refresh_outcome_unknown`), `revoke_token` (RFC 7009), `build_end_session_url` and `verify_access_token`
   (RS256, PS256 and ES256, by the key's own algorithm).
 - A token answer the client cannot use has its tokens revoked before the error is raised.
+- While the issuer does not answer, access tokens are verified with the keys kept until their `max-age` has passed;
+  threads that waited for a read that failed share its failure, and the issuer is asked again 5 seconds later at the
+  earliest.
+- A refresh request that was never sent (the issuer's name not found, connection refused or timed out, TLS handshake
+  failed) is `oauth/network_error` and its refresh token is still good; a transport of your own says so by raising
+  `RequestNotSent`.
 - Every error derives from `RakomiError` and has a stable `code`; when the server answered, also `status`, `error`,
   `error_description`, `request_id` and `retry_after_seconds`.
 - `Discovery` gains `jwks_max_age`, `revocation_epoch` and a property for each endpoint the client uses.

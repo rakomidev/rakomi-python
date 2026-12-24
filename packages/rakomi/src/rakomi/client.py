@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import timezone
-from typing import Any, Callable, Iterable, Mapping, Optional, Union
+from typing import Any, Callable, Generic, Iterable, Mapping, Optional, TypeVar, Union
 
 from rakomi import _jwt, _redirect_uri
 from rakomi import discovery as _discovery
@@ -33,7 +33,7 @@ from rakomi.errors import (
     StateMismatchError,
     TokenError,
 )
-from rakomi.transport import Response, Transport, _post, _post_opener
+from rakomi.transport import RequestNotSent, Response, Transport, _post, _post_opener
 
 __all__ = ["AuthorizationRequest", "Client", "EndSessionRequest", "TokenSet", "VerifiedAccessToken"]
 
@@ -44,7 +44,9 @@ _DEFAULT_CLOCK_TOLERANCE = 30
 _MAX_CLOCK_TOLERANCE = 120
 _DISCOVERY_TTL = 300
 _JWKS_MAX_AGE = 3600
-_JWKS_REFRESH_INTERVAL = 30
+_JWKS_REFRESH_AGE = 300  # age at which a key set that is still usable is read again
+_JWKS_REFRESH_INTERVAL = 30  # shortest time between two reads of the key set while the one kept is usable
+_FAILURE_PAUSE = 5  # time a failed read answers every call that needs its document
 _MAX_ACCESS_TOKEN_AGE = 3660
 _CONNECT_TIMEOUT = 5.0
 # The server hands a rotation whose answer was lost to an identical retry for 10 s: a refresh request ends within
@@ -71,6 +73,8 @@ _OAUTH_ERRORS = frozenset({
 })
 
 _logger = logging.getLogger("rakomi")
+
+_NOT_SENT = object()  # what sending a form came to when no byte of it left
 
 
 @dataclass(frozen=True, repr=False)
@@ -124,16 +128,21 @@ class VerifiedAccessToken:
 
     ``claims`` is its payload. ``client_id`` is the client it was issued to (``client_id``, RFC 9068 section 2.2, else
     ``azp``, OpenID Connect Core section 2). ``user_id`` is ``sub`` for a user token and ``None`` for a
-    machine-to-machine token (``is_m2m``), whose ``sub`` names the client, not a user.
+    machine-to-machine token (``is_m2m``), whose ``sub`` names the client, not a user. ``is_anonymous`` is true for a
+    guest, who has no ``email`` until the account is claimed.
     """
 
     claims: Mapping[str, Any]
     client_id: Optional[str]
     user_id: Optional[str]
     is_m2m: bool
+    is_anonymous: bool
 
     def __repr__(self) -> str:
-        return f"VerifiedAccessToken(client_id={self.client_id!r}, user_id={self.user_id!r}, is_m2m={self.is_m2m!r})"
+        return (
+            f"VerifiedAccessToken(client_id={self.client_id!r}, user_id={self.user_id!r}, is_m2m={self.is_m2m!r}, "
+            f"is_anonymous={self.is_anonymous!r})"
+        )
 
 
 class _Flight:
@@ -149,9 +158,31 @@ class _Flight:
 class _KeySet:
     keys: list[Any]
     epoch: Optional[int]
-    expires_at: float
-    checked_at: float
+    max_age: float
+    uri: str
     parsed: dict[str, Optional[tuple[_jwt.PublicKey, str]]]
+
+
+_T = TypeVar("_T")
+
+
+class _Kept(Generic[_T]):
+    """A document of the issuer and the last failure to read it, each with its time. Both are replaced whole, under
+    the lock of the reader, and read without it."""
+
+    def __init__(self) -> None:
+        self.value: Optional[tuple[_T, float]] = None
+        self.failure: Optional[tuple[RakomiError, float]] = None
+
+    def raise_recent_failure(self) -> None:
+        """Raises the failure of a read that ended less than 5 s ago."""
+        failure = self.failure
+        if failure is not None and _discovery._monotonic() < failure[1] + _FAILURE_PAUSE:
+            raise copy.copy(failure[0])
+
+    def last_read(self) -> Optional[float]:
+        """When the document was last asked for, whether or not it could be read."""
+        return max((kept[1] for kept in (self.value, self.failure) if kept is not None), default=None)
 
 
 class Client:
@@ -197,9 +228,9 @@ class Client:
         self._clock = clock
         self._clock_tolerance = _tolerance(clock_tolerance)
         self._discovery_lock = threading.Lock()
-        self._discovered: Optional[tuple[Discovery, float]] = None
-        self._keys_lock = threading.Lock()
-        self._keys: Optional[_KeySet] = None
+        self._discovery: _Kept[Discovery] = _Kept()
+        self._keys_lock = threading.Lock()  # taken before _discovery_lock, never after it
+        self._keys: _Kept[_KeySet] = _Kept()
         self._flights_lock = threading.Lock()
         self._flights: dict[tuple[str, Optional[str]], _Flight] = {}
 
@@ -219,8 +250,8 @@ class Client:
     def discover(self) -> Discovery:
         """The issuer's metadata (RFC 8414, else OpenID Connect discovery) and key set, kept for 300 seconds.
 
-        Concurrent calls that miss share one discovery. One that fails or runs out of time is not kept. The result is
-        the caller's own copy. Raises :class:`DiscoveryError`."""
+        Concurrent calls that miss share one discovery, and its failure when it fails; the issuer is asked again 5
+        seconds later at the earliest. The result is the caller's own copy. Raises :class:`DiscoveryError`."""
         return copy.deepcopy(self._discover())
 
     def build_authorization_request(
@@ -248,7 +279,8 @@ class Client:
 
         ``state`` must equal ``expected_state`` (compared in constant time). ``iss`` must be present when the issuer
         advertises RFC 9207, and must equal the issuer exactly whenever it is present. An ``error`` parameter raises
-        :class:`OAuthError` with its code."""
+        :class:`OAuthError` with its code. A ``code``, ``state`` or ``iss`` repeated in a query string is refused
+        (RFC 6749, section 3.1)."""
         params = _callback_parameters(query)
         if not expected_state or not _same_secret(params.get("state"), expected_state):
             raise StateMismatchError("the state of the callback is not the one stored for this sign-in")
@@ -291,7 +323,10 @@ class Client:
 
         Concurrent calls with the same token share one request. When the answer is lost (none arrived, or a 5xx other
         than 503 and 521 to 523) within 8 seconds, the request is sent once more at once; when that does not settle
-        it, :class:`RefreshOutcomeUnknownError`: end the session and never present that refresh token again."""
+        it, :class:`RefreshOutcomeUnknownError`: end the session and never present that refresh token again. A request
+        that was never sent (the issuer's name not found, no connection) is :class:`OAuthError`
+        ``oauth/network_error``: the refresh token is still good, try again later. So it is after a
+        :class:`DiscoveryError`: nothing was sent."""
         self._required_client_id()
         key = (_text(refresh_token, "refresh_token"), None if scope is None else _text(scope, "scope"))
         with self._flights_lock:
@@ -373,7 +408,11 @@ class Client:
 
         With ``audience``, ``aud`` must equal it exactly (the resource your API is registered as). Without it, ``aud``
         must be the Rakomi platform audience and ``required_tenant_id`` is mandatory. ``required_client_id`` pins the
-        client the token was issued to. Raises :class:`TokenError` or :class:`ConfigurationError`."""
+        client the token was issued to.
+
+        The key set is read again every 5 minutes; while the issuer cannot be reached, the keys kept are used until
+        their ``max-age`` (at most 1 hour) has passed. Raises :class:`TokenError`, :class:`DiscoveryError` or
+        :class:`ConfigurationError`."""
         if audience is None and required_tenant_id is None:
             raise ConfigurationError("without an audience, required_tenant_id is mandatory", code="config/missing_pin")
         for name, pin in (("audience", audience), ("required_tenant_id", required_tenant_id),
@@ -388,14 +427,14 @@ class Client:
         if not isinstance(aud, str) or aud != (PLATFORM_AUDIENCE if audience is None else audience):
             raise TokenError("the token is not for this audience", code="token/invalid_audience")
         client_id = _token_client_id(claims)
-        is_m2m = claims.get("m2m") is True
+        is_m2m, is_anonymous = claims.get("m2m") is True, claims.get("is_anonymous") is True
         if is_m2m and client_id is None:
             raise TokenError("a machine-to-machine token names no client", code="token/missing_claims")
         required = ["sub", "tenant_id", "jti"]
         if not is_m2m:
             required.append("sid")
             # A guest token has no email until the account is claimed.
-            if claims.get("is_anonymous") is not True:
+            if not is_anonymous:
                 required.append("email")
         _require_strings(claims, required)
         iat = self._check_times(claims)
@@ -415,7 +454,11 @@ class Client:
         if required_client_id is not None and client_id != required_client_id:
             raise TokenError("the token was issued to another client", code="token/client_mismatch")
         return VerifiedAccessToken(
-            claims=claims, client_id=client_id, user_id=None if is_m2m else claims["sub"], is_m2m=is_m2m
+            claims=claims,
+            client_id=client_id,
+            user_id=None if is_m2m else claims["sub"],
+            is_m2m=is_m2m,
+            is_anonymous=is_anonymous,
         )
 
     # ── configuration ───────────────────────────────────────────────────────────────────────────────────────────
@@ -437,38 +480,95 @@ class Client:
     # ── discovery and keys ──────────────────────────────────────────────────────────────────────────────────────
 
     def _discover(self) -> Discovery:
+        return self._discovered()[0]
+
+    def _discovered(self) -> tuple[Discovery, float]:
+        """The discovery kept, or a new one, and when it was read. One thread asks the issuer; the ones that waited
+        for it get what it got, its failure included."""
+
+        def kept() -> Optional[tuple[Discovery, float]]:
+            found = self._discovery.value
+            return found if found is not None and _discovery._monotonic() < found[1] + _DISCOVERY_TTL else None
+
+        found = kept()
+        if found is not None:
+            return found
         with self._discovery_lock:
-            if self._discovered is not None and self._discovered[1] > _discovery._monotonic():
-                return self._discovered[0]
-            result = discover(self._issuer, timeout=self._timeout, opener=self._opener())
-            now = _discovery._monotonic()
-            self._discovered = (result, now + _DISCOVERY_TTL)
-            with self._keys_lock:
-                self._keys = _key_set(result.jwks, result.jwks_max_age, now)
-            return result
+            found = kept()
+            if found is not None:
+                return found
+            self._discovery.raise_recent_failure()
+            try:
+                result = discover(self._issuer, timeout=self._timeout, opener=self._opener())
+            except DiscoveryError as exc:
+                self._discovery.failure = (exc, _discovery._monotonic())
+                raise
+            self._discovery.value = found = (result, _discovery._monotonic())
+            self._discovery.failure = None
+            return found
 
     def _opener(self) -> Optional[_discovery.Opener]:
         return None if self._http is None else _TransportOpener(self._http)
 
     def _key_for(self, kid: str) -> tuple[_jwt.PublicKey, str, Optional[int]]:
-        """The usable key with this kid, its alg and the key set's revocation epoch. The key set is read again when it
-        is older than its max-age, and at most once per 30 s for an unknown kid."""
-        jwks_uri = self._discover().jwks_uri
-        with self._keys_lock:
-            keys = self._keys
-            now = _discovery._monotonic()
-            if keys is None or keys.expires_at <= now:
-                keys = self._keys = self._fetch_keys(jwks_uri)
+        """The usable key with this kid, its alg and the key set's revocation epoch. For an unknown kid the key set is
+        read again, at most once per 30 s; while the last read is a failed one, the kid may be a new key's, and that
+        failure is raised."""
+        keys = self._key_set()
+        found = _find_key(keys, kid)
+        if found is None:
+            if not self._keys_read_lately():
+                with self._keys_lock:
+                    if not self._keys_read_lately():
+                        self._read_keys(keys.uri)
+            keys = self._usable_keys() or keys  # another thread may have read a newer set meanwhile
             found = _find_key(keys, kid)
-            if found is None and now - keys.checked_at >= _JWKS_REFRESH_INTERVAL:
-                keys.checked_at = now  # a read that fails counts too
-                keys = self._keys = self._fetch_keys(jwks_uri)
-                found = _find_key(keys, kid)
-            if found is None:
-                raise TokenError("the issuer publishes no usable key with the token's kid", code="jwks/no_matching_key")
-            return found[0], found[1], keys.epoch
+        if found is None:
+            failure = self._keys.failure
+            if failure is not None:
+                raise copy.copy(failure[0])
+            raise TokenError("the issuer publishes no usable key with the token's kid", code="jwks/no_matching_key")
+        return found[0], found[1], keys.epoch
 
-    def _fetch_keys(self, jwks_uri: str) -> _KeySet:
+    def _usable_keys(self) -> Optional[_KeySet]:
+        """The key set kept while its max-age has not passed."""
+        found = self._keys.value
+        return found[0] if found is not None and _discovery._monotonic() < found[1] + found[0].max_age else None
+
+    def _keys_read_lately(self) -> bool:
+        last = self._keys.last_read()
+        return last is not None and _discovery._monotonic() < last + _JWKS_REFRESH_INTERVAL
+
+    def _key_set(self) -> _KeySet:
+        found = self._keys.value
+        keys = self._usable_keys()
+        if keys is not None and found is not None:
+            # One thread at a time reads old keys again; the others, and this one when it fails, use the keys kept.
+            if _discovery._monotonic() >= found[1] + _JWKS_REFRESH_AGE and self._keys_lock.acquire(blocking=False):
+                try:
+                    if not self._keys_read_lately():
+                        return self._read_keys(keys.uri)
+                except TokenError as exc:
+                    _warn("%s; the keys kept are used until their max-age has passed", exc)
+                finally:
+                    self._keys_lock.release()
+            return keys
+        with self._keys_lock:
+            keys = self._usable_keys()
+            if keys is not None:
+                return keys
+            self._keys.raise_recent_failure()
+            result, at = self._discovered()
+            last = self._keys.last_read()
+            if last is None or last < at:
+                keys = _key_set(result.jwks, result.jwks_max_age, result.jwks_uri)
+                self._keys.value, self._keys.failure = (keys, at), None
+                if _discovery._monotonic() < at + keys.max_age:
+                    return keys
+            return self._read_keys(result.jwks_uri)
+
+    def _read_keys(self, jwks_uri: str) -> _KeySet:
+        """Reads the key set. The caller holds ``_keys_lock``."""
         opener = self._opener() or _discovery._default_opener()
         try:
             jwks, max_age = _discovery._fetch_jwks(
@@ -477,8 +577,12 @@ class Client:
         except DiscoveryError as exc:
             code = exc.code
         else:
-            return _key_set(jwks, max_age, _discovery._monotonic())
-        raise TokenError(f"the issuer's key set could not be read ({code})", code="jwks/fetch_failed")
+            keys = _key_set(jwks, max_age, jwks_uri)
+            self._keys.value, self._keys.failure = (keys, _discovery._monotonic()), None
+            return keys
+        error = TokenError(f"the issuer's key set could not be read ({code})", code="jwks/fetch_failed")
+        self._keys.failure = (error, _discovery._monotonic())
+        raise error
 
     # ── verification ────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -550,7 +654,7 @@ class Client:
     def _post_form(self, url: str, form: Mapping[str, str], timeout: float) -> Optional[Response]:
         """POSTs a form with the client's authentication (RFC 6749, section 2.3). ``None``: no answer arrived.
 
-        Raises ``oauth/network_error`` when the request was never sent because too many are still running."""
+        Raises ``oauth/network_error`` when the request was certainly not sent."""
         fields = dict(form)
         headers = {"content-type": "application/x-www-form-urlencoded", "accept": "application/json"}
         client_id = self._required_client_id()
@@ -565,28 +669,31 @@ class Client:
         connections = _discovery._Connections(connect_timeout=_CONNECT_TIMEOUT)
         custom = self._http
 
-        def send() -> Optional[Response]:
+        def send() -> object:
             try:
                 if custom is not None:
                     return custom("POST", url, headers, body)
                 return _post(self._post_opener, connections, timeout, url, headers, body)
             except (KeyboardInterrupt, SystemExit, GeneratorExit):
                 raise
-            except BaseException:  # whatever a transport raises: no answer arrived
-                return None
+            except RequestNotSent:
+                return _NOT_SENT
+            except BaseException:  # whatever else a transport raises: no answer arrived
+                return None if custom is not None or connections.started else _NOT_SENT
 
-        not_sent = False
         response: Any = None
         try:
             response = _discovery._within_deadline(
                 send, connections, _discovery._monotonic() + timeout, timeout
             )
-        except _discovery._Overloaded:
-            not_sent = True
+        except _discovery._Overloaded:  # too many requests are still running
+            response = _NOT_SENT
         except _discovery._TimedOut:
-            pass
-        if not_sent:
-            raise _network_error("too many requests are still running; this one was not sent")
+            # The connections are closed by now, so one that was not ready never carries the request.
+            if custom is None and not connections.started:
+                response = _NOT_SENT
+        if response is _NOT_SENT:
+            raise _network_error("the request was not sent to the authorization server")
         return response if type(getattr(response, "status", None)) is int else None
 
     def _refresh_once(self, refresh_token: str, scope: Optional[str]) -> TokenSet:
@@ -595,19 +702,25 @@ class Client:
             form["scope"] = scope
         timeout = min(self._timeout, _REFRESH_TIMEOUT)
         endpoint = self._discover().token_endpoint
-        started = self._clock()
-        response = self._post_form(endpoint, form, timeout)
+        started = (_discovery._monotonic(), self._clock())
+        response = self._post_form(endpoint, form, timeout)  # raises when it was not sent: the token is still good
         if _is_lost(response):
-            if self._clock() - started > _RETRY_DEADLINE:
+            if self._elapsed_since(started) > _RETRY_DEADLINE:
                 raise _outcome_unknown()
             try:
                 response = self._post_form(endpoint, form, timeout)
-            except OAuthError:
+            except OAuthError:  # not sent, but the first one may have rotated the token
                 response = None
             if response is None or not _is_settled(response):
                 raise _outcome_unknown()
         assert response is not None
         return self._token_answer(response, nonce=None, refresh=True)
+
+    def _elapsed_since(self, started: tuple[float, float]) -> float:
+        """Seconds since ``started`` by the monotonic clock, which a change of the system time does not move, or by the
+        ``clock`` passed in when that shows more."""
+        elapsed = _discovery._monotonic() - started[0]
+        return elapsed if self._clock is time.time else max(elapsed, self._clock() - started[1])
 
     def _token_answer(self, response: Response, *, nonce: Optional[str], refresh: bool) -> TokenSet:
         if not 200 <= response.status <= 299:
@@ -620,7 +733,7 @@ class Client:
             if reason is not None:
                 raise OAuthError(f"the token answer {reason}", code="oauth/invalid_token_response")
             if body.get("id_token") is not None:
-                claims = self._verify_id_token(body["id_token"], nonce)
+                claims = self._verify_new_id_token(body["id_token"], nonce)
         except Exception:
             # The session the dropped answer started must not outlive the error.
             if successor is not None:
@@ -639,6 +752,15 @@ class Client:
             id_token_claims=claims,
         )
 
+    def _verify_new_id_token(self, id_token: str, nonce: Optional[str]) -> dict[str, Any]:
+        """Verifies the ID token of a token answer. A :class:`DiscoveryError` would say that nothing was sent, so keys
+        that cannot be read are a :class:`TokenError` here."""
+        try:
+            return self._verify_id_token(id_token, nonce)
+        except DiscoveryError as exc:
+            code = exc.code
+        raise TokenError(f"the issuer's key set could not be read ({code})", code="jwks/fetch_failed")
+
     def _revoke_dropped(self, token: str, token_type_hint: str) -> None:
         """Revokes a token of a dropped answer. A failure is logged without the token (only the error code, or the
         class of an unexpected error) and changes nothing."""
@@ -648,10 +770,7 @@ class Client:
             reason = exc.code if isinstance(exc, RakomiError) else type(exc).__name__
         else:
             return
-        try:
-            _logger.warning("the %s of a dropped token answer was not revoked (%s)", token_type_hint, reason)
-        except Exception:
-            pass
+        _warn("the %s of a dropped token answer was not revoked (%s)", token_type_hint, reason)
 
     def _endpoint_error(self, response: Response, endpoint: str) -> OAuthError:
         body = _json_body(response)
@@ -702,6 +821,13 @@ class _OpenedResponse(io.BytesIO):
 # ── helpers ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 
+def _warn(message: str, *details: object) -> None:
+    try:
+        _logger.warning(message, *details)
+    except Exception:  # a handler of the caller's; what this package was doing goes on
+        pass
+
+
 def _text(value: object, name: str) -> str:
     """``value`` when it is a string that can be sent: not blank, and encodable as UTF-8. The error never quotes it."""
     if isinstance(value, str) and value.strip():
@@ -741,6 +867,8 @@ def _callback_parameters(query: Union[str, Mapping[str, Any]]) -> dict[str, Any]
         raise ConfigurationError("query must be a mapping or a query string")
     params: dict[str, Any] = {}
     for name, value in urllib.parse.parse_qsl(query.removeprefix("?"), keep_blank_values=True):
+        if name in params and name in ("code", "state", "iss"):
+            raise OAuthError(f"the callback repeats {name}", code="oauth/invalid_request")
         params.setdefault(name, value)
     return params
 
@@ -763,13 +891,13 @@ def _with_query(url: str, params: Iterable[tuple[str, str]]) -> str:
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
 
 
-def _key_set(jwks: Mapping[str, Any], max_age: Optional[int], now: float) -> _KeySet:
+def _key_set(jwks: Mapping[str, Any], max_age: Optional[int], uri: str) -> _KeySet:
     epoch = jwks.get("revocation_epoch")
     return _KeySet(
         keys=jwks["keys"],
         epoch=epoch if type(epoch) is int and epoch > 0 else None,
-        expires_at=now + (_JWKS_MAX_AGE if max_age is None else min(max_age, _JWKS_MAX_AGE)),
-        checked_at=now,
+        max_age=_JWKS_MAX_AGE if max_age is None else min(max_age, _JWKS_MAX_AGE),
+        uri=uri,
         parsed={},
     )
 

@@ -35,7 +35,7 @@ platform, not of your tenant, and its keys never verify your tokens.
 ## Development
 
 ```sh
-uv run --no-project --with pytest --with cryptography pytest
+uv run --no-project --with-requirements tests/requirements.txt pytest
 for d in packages/*; do uv build "$d" --out-dir dist; done
 ```
 

@@ -17,7 +17,13 @@ from rakomi.discovery import (
     _split_url,
 )
 
-__all__ = ["Response", "Transport"]
+__all__ = ["RequestNotSent", "Response", "Transport"]
+
+
+class RequestNotSent(Exception):
+    """Raised by a :class:`Transport` when the request was certainly not sent: the name was not found, or the
+    connection or the TLS handshake failed. A refresh token is then still good; after any other exception it may have
+    been used."""
 
 
 @dataclass(frozen=True, repr=False)
@@ -36,7 +42,8 @@ class Transport(Protocol):
     """A transport of your own, passed as ``http`` to :class:`rakomi.Client`: any callable with this signature.
 
     ``method`` is ``"GET"`` or ``"POST"``; ``body`` is a string or ``None``. It returns a :class:`Response`, whatever
-    the status, or raises when no answer arrives. It must verify TLS certificates, must not follow redirects and must
+    the status, or raises when no answer arrives: :class:`RequestNotSent` when the request was certainly not sent, any
+    other exception when it may have been. It must verify TLS certificates, must not follow redirects and must
     not send a request again on its own. It runs in a thread; when the time is up the call ends without waiting for it.
     """
 

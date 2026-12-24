@@ -17,7 +17,6 @@ import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-import rakomi.client as client_module
 import rakomi.discovery as discovery_module
 from rakomi import (
     Client,
@@ -26,6 +25,7 @@ from rakomi import (
     OAuthError,
     RakomiError,
     RefreshOutcomeUnknownError,
+    RequestNotSent,
     Response,
     TokenError,
 )
@@ -247,6 +247,36 @@ def test_a_refresh_that_was_never_sent_keeps_its_token_usable(monkeypatch: pytes
     assert server.count(TOKEN_URL) == 0
 
 
+def raising(*errors: BaseException) -> Answer:
+    """A token endpoint whose requests end with these errors, one after another."""
+    left = list(errors)
+
+    def answer(_: Any) -> Response:
+        raise left.pop(0)
+
+    return answer
+
+
+def test_a_refresh_the_transport_did_not_send_keeps_its_token() -> None:
+    server = Server(token=raising(RequestNotSent()))
+    assert code_of(lambda: make(server).refresh_token("rt-1")) == "oauth/network_error"
+    assert server.count(TOKEN_URL) == 1
+
+
+def test_a_lost_refresh_whose_retry_was_not_sent_stays_unknown() -> None:
+    server = Server(token=raising(OSError(), RequestNotSent()))
+    assert code_of(lambda: make(server).refresh_token("rt-1")) == "auth/refresh_outcome_unknown"
+    assert server.count(TOKEN_URL) == 2
+
+
+def test_the_retry_deadline_is_not_moved_by_the_system_time(monotonic: list[float]) -> None:
+    started = (discovery_module._monotonic(), time.time() - 100)
+    assert Client(ISSUER)._elapsed_since(started) < 1
+    assert Client(ISSUER, clock=lambda: 50)._elapsed_since((started[0], 41)) == 9
+    monotonic[0] = 20
+    assert Client(ISSUER, clock=lambda: 50)._elapsed_since((started[0], 41)) >= 20
+
+
 # ── code exchange and dropped answers ───────────────────────────────────────────────────────────────────────────────
 
 
@@ -344,10 +374,17 @@ def test_redirect_uris_a_client_can_register(uri: str) -> None:
     assert make(Server()).build_authorization_request(uri).url
 
 
-def test_a_callback_is_read_from_a_query_string_and_the_first_of_a_repeated_parameter_counts() -> None:
+def test_a_callback_is_read_from_a_query_string() -> None:
     client = make(Server())
-    query = f"?code=c%2B1&state=s&iss={ISSUER}&code=other&state=other"
+    query = f"?code=c%2B1&state=s&iss={ISSUER}&other=1&other=2"
     assert client.validate_callback(query, expected_state="s") == "c+1"
+
+
+@pytest.mark.parametrize("repeated", ["code=c", "state=s", f"iss={ISSUER}", "c%6Fde=other", "code="])
+def test_a_repeated_callback_parameter_is_refused(repeated: str) -> None:
+    client = make(Server())
+    query = f"code=c&state=s&iss={ISSUER}&{repeated}"
+    assert code_of(lambda: client.validate_callback(query, expected_state="s")) == "oauth/invalid_request"
 
 
 @pytest.mark.parametrize("expected", [None, "", "\ud800"])
@@ -401,36 +438,157 @@ def test_an_unknown_kid_reads_the_key_set_again_at_most_once_per_30_seconds(mono
     assert server.count(JWKS_URL) == 2
     # A read that fails counts as the read of these 30 seconds, and known keys still verify.
     monotonic[0] = 62
-    server.routes[JWKS_URL] = Response(500)
-    assert [verify(), verify()] == ["jwks/fetch_failed", "jwks/no_matching_key"]
+    answered, server.routes[JWKS_URL] = server.routes[JWKS_URL], Response(500)
+    # The unknown kid may be a new key's: that is not the token's fault until the key set could be read again.
+    assert [verify(), verify()] == ["jwks/fetch_failed"] * 2
+    monotonic[0] = 91
+    assert verify() == "jwks/fetch_failed"
     assert server.count(JWKS_URL) == 3
     assert client.verify_access_token(vector_token("user-token-shape"), audience=AUDIENCE)
+    monotonic[0] = 93
+    server.routes[JWKS_URL] = answered
+    assert verify() == "jwks/no_matching_key"
+    assert server.count(JWKS_URL) == 4
 
 
-def test_the_key_set_is_read_again_after_its_max_age(monotonic: list[float], monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(client_module, "_DISCOVERY_TTL", 10_000)
+def verify_user(client: Client) -> Any:
+    return client.verify_access_token(vector_token("user-token-shape"), audience=AUDIENCE)
+
+
+def no_answer(*_: Any) -> None:
+    raise OSError("no answer")
+
+
+def test_keys_are_read_again_after_5_minutes_and_outlive_an_issuer_that_does_not_answer(
+    monotonic: list[float], caplog: pytest.LogCaptureFixture
+) -> None:
     server = Server()
     client = make(server)
-    token = vector_token("user-token-shape")
-    client.verify_access_token(token, audience=AUDIENCE)
-    monotonic[0] = 599  # the fixture says max-age=600
-    client.verify_access_token(token, audience=AUDIENCE)
+    verify_user(client)
+    monotonic[0] = 299
+    verify_user(client)
     assert server.count(JWKS_URL) == 1
-    monotonic[0] = 601
-    client.verify_access_token(token, audience=AUDIENCE)
+    monotonic[0] = 301
+    verify_user(client)
+    verify_user(client)
+    assert (server.count(JWKS_URL), server.count(METADATA_URL)) == (2, 1)
+    assert caplog.records == []
+    # From here on the issuer does not answer: the keys read at 301 s are good for their 600 s.
+    server.before[JWKS_URL] = server.before[METADATA_URL] = no_answer
+    monotonic[0] = 602
+    verify_user(client)
+    verify_user(client)
+    assert server.count(JWKS_URL) == 3  # asked at most once per 30 s
+    monotonic[0] = 633
+    verify_user(client)
+    assert server.count(JWKS_URL) == 4
+    assert ["keys kept are used" in record.getMessage() for record in caplog.records] == [True, True]
+    monotonic[0] = 902
+    asked = server.count(METADATA_URL)
+    assert [code_of(lambda: verify_user(client)) for _ in range(2)] == ["discovery/failed"] * 2
+    assert server.count(METADATA_URL) == asked + 1
+
+
+def test_one_thread_reads_old_keys_again_while_the_others_use_them(monotonic: list[float]) -> None:
+    server = Server()
+    client = make(server)
+    verify_user(client)
+    server.before[JWKS_URL] = lambda: (time.sleep(0.6), no_answer())[1]
+    monotonic[0] = 301
+
+    def took(_: int) -> float:
+        started = time.monotonic()
+        verify_user(client)
+        return time.monotonic() - started
+
+    with ThreadPoolExecutor(8) as pool:
+        times = list(pool.map(took, range(8)))
+    assert sum(1 for seconds in times if seconds > 0.5) == 1
     assert server.count(JWKS_URL) == 2
-    monotonic[0] = 1300
-    server.routes[JWKS_URL] = Response(500)
-    assert code_of(lambda: client.verify_access_token(token, audience=AUDIENCE)) == "jwks/fetch_failed"
 
 
-def test_the_timeout_bounds_discovery_and_a_failed_read_is_not_kept() -> None:
+def fail_together(call: Callable[[], object], times: int = 10) -> tuple[set[str], int, float]:
+    """The codes of ``times`` calls made at once, the number of distinct errors, and the time they took."""
+
+    def one(_: int) -> RakomiError:
+        with pytest.raises(RakomiError) as info:
+            call()
+        return info.value
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(times) as pool:
+        errors = list(pool.map(one, range(times)))
+    return {error.code for error in errors}, len({id(error) for error in errors}), time.monotonic() - started
+
+
+def test_threads_that_waited_for_a_failed_discovery_share_its_failure(monotonic: list[float]) -> None:
+    server = Server()
+    server.before[METADATA_URL] = lambda: (time.sleep(0.2), no_answer())[1]
+    client = make(server)
+    codes, distinct, seconds = fail_together(client.discover)
+    assert (codes, distinct) == ({"discovery/failed"}, 10)
+    assert seconds < 1 and server.count(METADATA_URL) == 1
+    # The issuer is asked again after 5 seconds, not before.
+    monotonic[0] = 4
+    assert code_of(client.discover) == "discovery/failed"
+    assert server.count(METADATA_URL) == 1
+    monotonic[0] = 6
+    server.before.clear()
+    assert client.discover().issuer == ISSUER
+
+
+def test_a_discovery_error_of_a_refresh_means_that_nothing_was_sent(monotonic: list[float]) -> None:
+    server = Server()
+    client = make(server)
+    client.discover()
+
+    def rotate_then_go_silent(form: dict[str, str]) -> Response:
+        client._discovery.value = client._keys.value = None  # both expired while the answer was on its way
+        server.before[METADATA_URL] = no_answer
+        return tokens("rt-2", id_token=vector_token("user-token-shape"))
+
+    server.answers[TOKEN_URL] = rotate_then_go_silent
+    assert code_of(lambda: client.refresh_token("rt-1")) == "jwks/fetch_failed"
+    assert len(server.forms(TOKEN_URL)) == 1
+    monotonic[0] = 6
+    assert code_of(lambda: client.refresh_token("rt-1")) == "discovery/failed"
+    assert len(server.forms(TOKEN_URL)) == 1
+
+
+def test_threads_that_waited_for_expired_keys_share_one_failure(monotonic: list[float]) -> None:
+    server = Server()
+    server.routes[JWKS_URL] = Response(200, {"cache-control": "max-age=60"}, server.routes[JWKS_URL].body)
+    client = make(server)
+    verify_user(client)
+    monotonic[0] = 61  # discovery is still kept, the keys are not
+    server.before[JWKS_URL] = lambda: (time.sleep(0.2), no_answer())[1]
+    codes, _, seconds = fail_together(lambda: verify_user(client))
+    assert codes == {"jwks/fetch_failed"}
+    assert seconds < 1 and server.count(JWKS_URL) == 2
+    monotonic[0] = 67
+    server.before.clear()
+    assert verify_user(client).user_id == "user-1"
+
+
+def test_new_keys_are_used_as_soon_as_a_token_names_them(monotonic: list[float]) -> None:
+    server = Server()
+    full = server.routes[JWKS_URL]
+    server.routes[JWKS_URL] = Response(200, {}, '{"keys":[{"kty":"RSA","kid":"old","n":"AQAB","e":"AQAB"}]}')
+    client = make(server)
+    assert code_of(lambda: verify_user(client)) == "jwks/no_matching_key"
+    server.routes[JWKS_URL] = full
+    monotonic[0] = 31
+    assert verify_user(client).user_id == "user-1"
+
+
+def test_the_timeout_bounds_discovery_and_a_failed_read_is_not_kept(monotonic: list[float]) -> None:
     server = Server()
     server.before[JWKS_URL] = lambda: time.sleep(1)
     client = make(server, timeout=0.2)
     started = time.monotonic()
     assert code_of(client.discover) == "discovery/timeout"
     assert time.monotonic() - started < 0.8
+    monotonic[0] = 6
     server.before.clear()
     assert client.discover().issuer == ISSUER
 
@@ -442,6 +600,13 @@ def test_the_signer_signs_usable_tokens(signed: tuple[Signer, Client]) -> None:
     signer, client = signed
     verified = client.verify_access_token(signer.token(), audience=AUDIENCE)
     assert (verified.user_id, verified.client_id, verified.is_m2m) == ("user-1", "client-1", False)
+
+
+def test_a_guest_is_anonymous_only_by_the_json_true(signed: tuple[Signer, Client]) -> None:
+    signer, client = signed
+    guest = client.verify_access_token(signer.token(is_anonymous=True, email=...), audience=AUDIENCE)
+    user = client.verify_access_token(signer.token(is_anonymous=1), audience=AUDIENCE)
+    assert (guest.is_anonymous, user.is_anonymous) == (True, False)
 
 
 @pytest.mark.parametrize(("header", "code"), [
@@ -516,7 +681,7 @@ def test_a_second_spelling_of_the_same_signature_is_refused(signed: tuple[Signer
 
 @pytest.mark.parametrize("jwk", [
     {"use": "enc"}, {"alg": "RS512"}, {"alg": None}, {"alg": ["RS256"]}, {"kty": "EC"}, {"n": 5}, {"n": ""},
-    {"n": "AQAB"}, {"e": "Ag"}, {"n": "!"},
+    {"n": "AQAB"}, {"n": "!"}, {"e": "AQ"}, {"e": "Ag"}, {"e": "Aw"}, {"e": "AP__"}, {"e": "AQAC"},
 ])
 def test_unusable_keys_match_nothing(jwk: dict[str, Any]) -> None:
     server = Server()

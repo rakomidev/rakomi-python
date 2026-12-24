@@ -11,7 +11,7 @@ from typing import Any, Callable, Mapping, Optional
 
 import pytest
 
-from rakomi import Client, RakomiError, Response
+from rakomi import Client, RakomiError, RequestNotSent, Response
 from vectors import DIR, Clock, as_response, form_of, read
 
 MANIFEST = read("manifest.json")
@@ -37,6 +37,8 @@ class Script:
         self.check(exchange["request"], method, url, headers, body)
         response = exchange["response"]
         self.clock.now += response.get("delay_seconds", 0)
+        if response.get("not_sent"):
+            raise RequestNotSent
         if response.get("network_error"):
             raise OSError("no answer")
         return as_response(response)

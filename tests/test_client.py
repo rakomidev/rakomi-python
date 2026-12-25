@@ -159,6 +159,30 @@ def test_concurrent_refreshes_of_one_token_send_one_request() -> None:
     assert [result.refresh_token for result in results] == ["rt-2"] * 5
 
 
+def test_concurrent_refreshes_of_one_token_with_different_scopes_send_one_request() -> None:
+    gate = threading.Event()
+    server = Server(token=lambda form: (gate.wait(5), tokens())[1])
+    client = make(server)
+    client.discover()
+    with ThreadPoolExecutor(3) as pool:
+        futures = [pool.submit(client.refresh_token, "rt-1", scope=scope) for scope in (None, "openid", "openid email")]
+        time.sleep(0.3)
+        gate.set()
+        assert [future.result(10).refresh_token for future in futures] == ["rt-2"] * 3
+    assert server.count(TOKEN_URL) == 1
+
+
+def test_two_clients_never_share_the_refresh_of_one_token() -> None:
+    both = threading.Barrier(2, timeout=5)  # both requests are in flight before either is answered
+    server = Server(token=lambda form: (both.wait(), tokens("for-" + form["client_id"]))[1])
+    clients = [Client(ISSUER, client_id=name, http=server) for name in ("client-a", "client-b")]
+    for client in clients:
+        client.discover()
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(client.refresh_token, "rt-1") for client in clients]
+        assert [future.result(10).refresh_token for future in futures] == ["for-client-a", "for-client-b"]
+
+
 def test_concurrent_refreshes_share_the_error() -> None:
     gate = threading.Event()
     refused = Response(400, {}, '{"error":"invalid_grant"}')

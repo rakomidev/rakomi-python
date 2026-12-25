@@ -232,7 +232,8 @@ class Client:
         self._keys_lock = threading.Lock()  # taken before _discovery_lock, never after it
         self._keys: _Kept[_KeySet] = _Kept()
         self._flights_lock = threading.Lock()
-        self._flights: dict[tuple[str, Optional[str]], _Flight] = {}
+        # By the token alone: it is good for one request, whatever scope that request asks for.
+        self._flights: dict[str, _Flight] = {}
 
     def __repr__(self) -> str:
         return f"Client(issuer={self._issuer!r}, client_id={self._client_id!r}, auth={self._auth_method!r})"
@@ -321,19 +322,21 @@ class Client:
         """Refreshes tokens. Rakomi rotates the refresh token on every use: store the new refresh token BEFORE you
         use the new access token.
 
-        Concurrent calls with the same token share one request. When the answer is lost (none arrived, or a 5xx other
-        than 503 and 521 to 523) within 8 seconds, the request is sent once more at once; when that does not settle
-        it, :class:`RefreshOutcomeUnknownError`: end the session and never present that refresh token again. A request
-        that was never sent (the issuer's name not found, no connection) is :class:`OAuthError`
-        ``oauth/network_error``: the refresh token is still good, try again later. So it is after a
-        :class:`DiscoveryError`: nothing was sent."""
+        Concurrent calls of one client with the same token share one request, also when their scopes differ: the first
+        one's scope is asked for. When the answer is lost (none arrived, or a 5xx other than 503 and 521 to 523) within
+        8 seconds, the request is sent once more at once; when that does not settle it,
+        :class:`RefreshOutcomeUnknownError`: end the session and never present that refresh token again. A request that
+        was never sent (the issuer's name not found, no connection) is :class:`OAuthError` ``oauth/network_error``: the
+        refresh token is still good, try again later. So it is after a :class:`DiscoveryError`: nothing was sent."""
         self._required_client_id()
-        key = (_text(refresh_token, "refresh_token"), None if scope is None else _text(scope, "scope"))
+        _text(refresh_token, "refresh_token")
+        if scope is not None:
+            _text(scope, "scope")
         with self._flights_lock:
-            flight = self._flights.get(key)
+            flight = self._flights.get(refresh_token)
             leader = flight is None
             if flight is None:
-                flight = self._flights[key] = _Flight()
+                flight = self._flights[refresh_token] = _Flight()
         if not leader:
             flight.done.wait()
             if flight.error is not None:
@@ -342,14 +345,14 @@ class Client:
                 raise _outcome_unknown()
             return flight.value
         try:
-            flight.value = self._refresh_once(*key)
+            flight.value = self._refresh_once(refresh_token, scope)
             return flight.value
         except Exception as exc:
             flight.error = exc
             raise
         finally:
             with self._flights_lock:
-                del self._flights[key]
+                del self._flights[refresh_token]
             flight.done.set()
 
     def revoke_token(self, token: str, *, token_type_hint: Optional[str] = "refresh_token") -> None:

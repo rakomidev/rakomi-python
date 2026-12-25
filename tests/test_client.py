@@ -269,12 +269,13 @@ def test_a_lost_refresh_whose_retry_was_not_sent_stays_unknown() -> None:
     assert server.count(TOKEN_URL) == 2
 
 
-def test_the_retry_deadline_is_not_moved_by_the_system_time(monotonic: list[float]) -> None:
+def test_the_retry_deadline_counts_the_larger_of_the_two_clocks(monotonic: list[float]) -> None:
     started = (discovery_module._monotonic(), time.time() - 100)
-    assert Client(ISSUER)._elapsed_since(started) < 1
+    assert Client(ISSUER)._elapsed_since(started) >= 100  # the monotonic clock stood still
     assert Client(ISSUER, clock=lambda: 50)._elapsed_since((started[0], 41)) == 9
     monotonic[0] = 20
     assert Client(ISSUER, clock=lambda: 50)._elapsed_since((started[0], 41)) >= 20
+    assert Client(ISSUER)._elapsed_since((started[0], time.time() + 60)) >= 20  # the system time was set back
 
 
 # ── code exchange and dropped answers ───────────────────────────────────────────────────────────────────────────────

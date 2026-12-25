@@ -717,10 +717,9 @@ class Client:
         return self._token_answer(response, nonce=None, refresh=True)
 
     def _elapsed_since(self, started: tuple[float, float]) -> float:
-        """Seconds since ``started`` by the monotonic clock, which a change of the system time does not move, or by the
-        ``clock`` passed in when that shows more."""
-        elapsed = _discovery._monotonic() - started[0]
-        return elapsed if self._clock is time.time else max(elapsed, self._clock() - started[1])
+        """Seconds since ``started``: the larger of the monotonic clock's and ``clock``'s answer. The first can stop while
+        the machine sleeps, the second can be set back; either alone could allow a retry the server treats as reuse."""
+        return max(_discovery._monotonic() - started[0], self._clock() - started[1])
 
     def _token_answer(self, response: Response, *, nonce: Optional[str], refresh: bool) -> TokenSet:
         if not 200 <= response.status <= 299:

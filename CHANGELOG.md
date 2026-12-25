@@ -17,6 +17,8 @@ The full sign-in flow: `rakomi.Client`, also exported by `rakomi_sdk`.
 - While the issuer does not answer, access tokens are verified with the keys kept until their `max-age` has passed;
   threads that waited for a read that failed share its failure, and the issuer is asked again 5 seconds later at the
   earliest.
+- The 8 seconds within which a lost refresh is retried are measured with the monotonic clock and the system clock
+  together, and the larger answer counts.
 - A refresh request that was never sent (the issuer's name not found, connection refused or timed out, TLS handshake
   failed) is `oauth/network_error` and its refresh token is still good; a transport of your own says so by raising
   `RequestNotSent`.

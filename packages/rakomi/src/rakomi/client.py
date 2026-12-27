@@ -382,14 +382,14 @@ class Client:
         # The flight exists before it is entered, and is entered inside the try: an interrupt in between leaves no entry
         # that nobody lands.
         own = flight = _Flight()
-        counted, returned = True, False
+        counted = returned = False
         try:
             with self._flights_lock:
                 flight = self._flights.setdefault(refresh_token, own)
                 if flight is not own:
-                    counted = False
                     flight.wanted += 1
-                    counted = True
+                # Only now: a call that is not counted must never take away the count of another one.
+                counted = True
             tokens = (
                 self._send_refresh(refresh_token, scope, own)
                 if flight is own
@@ -444,8 +444,9 @@ class Client:
 
     def _refresh_limit(self) -> float:
         """Seconds within which a refresh ends, whatever happens: the discovery of another thread, its own, the key set
-        another thread reads, its own read of it, and the request with its retry."""
-        return 4 * self._timeout + 2 * min(self._timeout, _REFRESH_TIMEOUT)
+        another thread reads, its own read of it, and the request with its retry; and some for the work in between, so
+        that a refresh still on its way is not given up."""
+        return 4 * self._timeout + 2 * min(self._timeout, _REFRESH_TIMEOUT) + 5
 
     def _leave(self, flight: _Flight) -> None:
         """A call ends without the tokens of the flight. When they have landed and no other call wants them, they are

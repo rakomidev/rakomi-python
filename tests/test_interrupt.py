@@ -396,10 +396,33 @@ def test_an_interrupt_of_a_refresh_leaves_no_entry_behind() -> None:
     assert step > 5
 
 
+def test_an_interrupted_waiting_thread_never_gives_up_the_tokens_of_another_call() -> None:
+    step, interrupted = 0, True
+    while interrupted:
+        step += 1
+        client = make(Server())
+        # Python can leave a `with` without the release; this lock can then still be taken by the same thread.
+        client._flights_lock = threading.RLock()  # type: ignore[assignment]
+        flight = client._flights["rt-1"] = client_module._Flight()  # another thread sends it, and wants its tokens
+        flight.error = client_module._outcome_unknown()
+        flight.done.set()
+
+        def wait() -> None:
+            try:
+                client.refresh_token("rt-1")
+            except RefreshOutcomeUnknownError:
+                pass
+
+        interrupted = interrupted_at(step, client_module.Client.refresh_token, wait)
+        assert flight.wanted >= 1, f"the other call is no longer counted after an interrupt at step {step}"
+    assert step > 5
+
+
 def test_a_refresh_nobody_ends_does_not_hold_the_next_call_forever() -> None:
     server = Server()
     client = make(server, timeout=0.1)
     client.discover()
+    client._refresh_limit = lambda: 0.2  # type: ignore[method-assign]
     client._flights["rt-1"] = client_module._Flight()  # its thread is gone
     waiting, outcome = in_thread(lambda: client.refresh_token("rt-1"))
     waiting.join(10)
@@ -409,9 +432,10 @@ def test_a_refresh_nobody_ends_does_not_hold_the_next_call_forever() -> None:
 
 
 def test_the_wait_for_a_refresh_is_longer_than_the_refresh() -> None:
-    # The discovery waited for and its own, the key set waited for and its own read, the request and its retry.
-    assert make(Server(), timeout=60)._refresh_limit() == 4 * 60 + 2 * 6
-    assert make(Server(), timeout=2)._refresh_limit() == 6 * 2
+    # The discovery waited for and its own, the key set waited for and its own read, the request and its retry; and
+    # some seconds for the work in between.
+    assert make(Server(), timeout=60)._refresh_limit() == 4 * 60 + 2 * 6 + 5
+    assert make(Server(), timeout=2)._refresh_limit() == 6 * 2 + 5
 
 
 def test_tokens_that_an_unexpected_error_drops_in_the_background_are_revoked(interrupt: type[BaseException]) -> None:

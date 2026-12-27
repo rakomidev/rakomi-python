@@ -162,6 +162,7 @@ class _Flight:
         self.error: Optional[RakomiError] = None
         self.wanted = 1
         self.unsent = False
+        self.started = False  # _send_refresh sees to its end
 
 
 class _TokenCall:
@@ -378,26 +379,37 @@ class Client:
         _text(refresh_token, "refresh_token")
         if scope is not None:
             _text(scope, "scope")
-        with self._flights_lock:
-            flight = self._flights.get(refresh_token)
-            leader = flight is None
-            if flight is None:
-                flight = self._flights[refresh_token] = _Flight()
-            else:
-                flight.wanted += 1
-        returned = False
+        # The flight exists before it is entered, and is entered inside the try: an interrupt in between leaves no entry
+        # that nobody lands.
+        own = flight = _Flight()
+        counted, returned = True, False
         try:
-            tokens = self._send_refresh(refresh_token, scope, flight) if leader else self._wait_for(flight)
+            with self._flights_lock:
+                flight = self._flights.setdefault(refresh_token, own)
+                if flight is not own:
+                    counted = False
+                    flight.wanted += 1
+                    counted = True
+            tokens = (
+                self._send_refresh(refresh_token, scope, own)
+                if flight is own
+                else self._wait_for(refresh_token, flight)
+            )
             returned = True
             return tokens
         finally:
             if not returned:
-                self._leave(flight)
+                if flight is own and not own.started:
+                    own.unsent = True
+                    self._land(refresh_token, own)
+                if counted:
+                    self._leave(flight)
 
     def _send_refresh(self, refresh_token: str, scope: Optional[str], flight: _Flight) -> TokenSet:
         call = _TokenCall()
         handed_over = False
         try:
+            flight.started = True
             flight.value = self._refresh_once(refresh_token, scope, call)
             return flight.value
         except RakomiError as exc:
@@ -415,13 +427,25 @@ class Client:
             if not handed_over:
                 self._land(refresh_token, flight)
 
-    def _wait_for(self, flight: _Flight) -> TokenSet:
-        flight.done.wait()
+    def _wait_for(self, refresh_token: str, flight: _Flight) -> TokenSet:
+        if not flight.done.wait(self._refresh_limit()):
+            # Whoever sent it is gone. The next call must not wait for it too.
+            with self._flights_lock:
+                gone = not flight.done.is_set()
+                if gone and self._flights.get(refresh_token) is flight:
+                    del self._flights[refresh_token]
+            if gone:
+                raise _outcome_unknown()
         if flight.error is not None:
             raise copy.copy(flight.error)
         if flight.value is None:  # the thread that sent the request was interrupted
             raise _not_sent() if flight.unsent else _outcome_unknown()
         return flight.value
+
+    def _refresh_limit(self) -> float:
+        """Seconds within which a refresh ends, whatever happens: the discovery of another thread, its own, the key set
+        another thread reads, its own read of it, and the request with its retry."""
+        return 4 * self._timeout + 2 * min(self._timeout, _REFRESH_TIMEOUT)
 
     def _leave(self, flight: _Flight) -> None:
         """A call ends without the tokens of the flight. When they have landed and no other call wants them, they are

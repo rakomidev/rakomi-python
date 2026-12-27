@@ -232,8 +232,8 @@ def test_the_last_waiting_thread_interrupted_after_the_outcome_revokes_its_token
     client = make(server)
     real = client._wait_for
 
-    def interrupted_at_the_end(flight: Any) -> Any:
-        real(flight)
+    def interrupted_at_the_end(*args: Any) -> Any:
+        real(*args)
         raise interrupt
 
     client._wait_for = interrupted_at_the_end
@@ -257,8 +257,8 @@ def test_a_waiting_thread_interrupted_after_the_outcome_leaves_the_tokens_to_the
     client = make(server)
     real = client._wait_for
 
-    def interrupted_at_the_end(flight: Any) -> Any:
-        real(flight)
+    def interrupted_at_the_end(*args: Any) -> Any:
+        real(*args)
         raise Stop
 
     client._wait_for = interrupted_at_the_end
@@ -324,42 +324,94 @@ def test_an_interrupt_before_the_retry_leaves_is_an_unknown_outcome_for_the_wait
     assert type(second[0]) is RefreshOutcomeUnknownError
 
 
-def test_an_interrupt_while_a_request_slot_is_taken_or_given_back_blocks_no_later_request() -> None:
-    kind = type(discovery._fetch_slots)
+def interrupted_at(
+    step: int, function: Any, call: Callable[[], object], spared: Callable[[], bool] = lambda: False
+) -> bool:
+    """Runs ``call`` and raises at the step-th trace event inside ``function``, its return included, not counting those
+    while ``spared``. True when it did."""
+    seen = 0
 
-    def interrupted_at(step: int, call: Callable[[], object]) -> bool:
-        """Runs ``call`` and raises at its step-th trace event, returns from functions included. True when it did."""
-        seen = 0
-
-        def trace(*_: Any) -> Any:
-            nonlocal seen
-            seen += 1
-            if seen == step:
-                raise Stop
+    def trace(frame: Any, event: str, _: Any) -> Any:
+        nonlocal seen
+        if frame.f_code is not function.__code__:
+            return None
+        if spared():
             return trace
+        seen += 1
+        if seen == step:
+            raise Stop
+        return trace
 
-        before = sys.gettrace()
-        sys.settrace(trace)
-        try:
-            call()
-        except (Stop, RuntimeError):  # RuntimeError: a semaphore that releases a lock it does not hold
-            pass
-        finally:
-            sys.settrace(before)
-        return seen >= step
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        call()
+    except Stop:
+        pass
+    finally:
+        sys.settrace(before)
+    return seen >= step
 
-    for take in (True, False):
-        step, interrupted = 0, True
-        while interrupted:
-            step += 1
-            slots = kind(2)
-            if not take:
-                assert slots.acquire(blocking=False)
-            interrupted = interrupted_at(step, (lambda: slots.acquire(blocking=False)) if take else slots.release)
-            thread, outcome = in_thread(lambda: slots.acquire(blocking=False))
-            thread.join(5)
-            assert outcome == [True], f"blocked after an interrupt at step {step}"
-        assert step > 2
+
+def test_an_interrupt_while_a_request_slot_is_taken_loses_no_slot() -> None:
+    step, interrupted = 0, True
+    while interrupted:
+        step += 1
+        slots, owner = discovery._Slots(1), object()
+        interrupted = interrupted_at(step, discovery._Slots.take, lambda: slots.take(owner))
+        slots.give_back(owner)
+        assert slots.take(object()), f"no slot after an interrupt at step {step}"
+        assert not slots.take(object())
+    assert step > 2
+
+
+def test_an_interrupt_before_the_request_starts_leaves_no_slot_taken() -> None:
+    step, interrupted = 0, True
+    while interrupted:
+        step += 1
+        connections = discovery._Connections(connect_timeout=1)
+        interrupted = interrupted_at(
+            step,
+            discovery._within_deadline,
+            lambda: discovery._within_deadline(lambda: None, connections, time.monotonic() + 20, 20),
+        )
+        until(lambda: not discovery._fetch_slots._owners)
+    assert step > 5
+
+
+def test_an_interrupt_of_a_refresh_leaves_no_entry_behind() -> None:
+    step, interrupted = 0, True
+    while interrupted:
+        step += 1
+        client = make(Server())
+        # Not while the lock is held: Python itself can leave a `with` without the release when the exception lands
+        # between its last statement and its end.
+        interrupted = interrupted_at(
+            step,
+            client_module.Client.refresh_token,
+            lambda: client.refresh_token("rt-1"),
+            client._flights_lock.locked,
+        )
+        assert client._flights == {}, f"an entry is left after an interrupt at step {step}"
+    assert step > 5
+
+
+def test_a_refresh_nobody_ends_does_not_hold_the_next_call_forever() -> None:
+    server = Server()
+    client = make(server, timeout=0.1)
+    client.discover()
+    client._flights["rt-1"] = client_module._Flight()  # its thread is gone
+    waiting, outcome = in_thread(lambda: client.refresh_token("rt-1"))
+    waiting.join(10)
+    assert type(outcome[0]) is RefreshOutcomeUnknownError
+    assert client._flights == {}
+    assert server.count(TOKEN_URL) == 0
+
+
+def test_the_wait_for_a_refresh_is_longer_than_the_refresh() -> None:
+    # The discovery waited for and its own, the key set waited for and its own read, the request and its retry.
+    assert make(Server(), timeout=60)._refresh_limit() == 4 * 60 + 2 * 6
+    assert make(Server(), timeout=2)._refresh_limit() == 6 * 2
 
 
 def test_tokens_that_an_unexpected_error_drops_in_the_background_are_revoked(interrupt: type[BaseException]) -> None:
@@ -480,7 +532,7 @@ def test_a_forked_process_never_waits_for_a_refresh_of_its_parent() -> None:
         except Stop: pass
         # Other threads of the parent are inside each lock, and hold every request slot, when it forks.
         for lock in (client._discovery_lock, client._keys_lock, client._flights_lock): lock.acquire()
-        while discovery._fetch_slots.acquire(blocking=False): pass
+        while discovery._fetch_slots.take(object()): pass
         pid = os.fork()
         if pid == 0:
             signal.alarm(10)

@@ -12,8 +12,11 @@ one version.
 - Threads that wait for a refresh whose own thread is interrupted get the outcome of its request, or
   `RefreshOutcomeUnknownError` when no usable answer comes; before, they could get that thread's own exception. When
   the request certainly never left, they get `oauth/network_error`: the refresh token is still good.
-- An interrupt that lands while a request is being started or ends can no longer leave a lock taken, after
-  which every later request of the process waited forever.
+- An interrupt that lands while a request is being started or ends can no longer leave the lock of the limit on
+  concurrent requests taken, after which every later request of the process waited forever, nor one of its slots.
+- A thread that waits for the refresh of another thread waits no longer than a refresh can take; then it gets
+  `RefreshOutcomeUnknownError`. Before, a refresh whose thread was interrupted at an unlucky moment held every later call
+  with the same refresh token forever.
 - A forked process no longer waits forever for a refresh, a discovery or a request its parent had in progress. A refresh
   the parent has sent is `RefreshOutcomeUnknownError` there.
 

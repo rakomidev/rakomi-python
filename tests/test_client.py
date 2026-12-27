@@ -265,8 +265,8 @@ def test_a_refresh_that_was_never_sent_keeps_its_token_usable(monkeypatch: pytes
     server = Server()
     client = make(server)
     client.discover()
-    monkeypatch.setattr(discovery_module, "_fetch_slots", threading.BoundedSemaphore(1))
-    discovery_module._fetch_slots.acquire()
+    monkeypatch.setattr(discovery_module, "_fetch_slots", discovery_module._Slots(1))
+    discovery_module._fetch_slots.take("another request")
     assert code_of(lambda: client.refresh_token("rt-1")) == "oauth/network_error"
     assert server.count(TOKEN_URL) == 0
 

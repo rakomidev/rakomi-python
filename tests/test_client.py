@@ -208,7 +208,7 @@ def test_a_later_refresh_sends_a_new_request() -> None:
     assert server.count(TOKEN_URL) == 2
 
 
-def test_an_interrupted_refresh_leaves_the_waiting_threads_with_an_unknown_outcome(
+def test_a_refresh_interrupted_before_it_sent_anything_tells_the_waiting_threads_so(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = make(Server())
@@ -236,7 +236,7 @@ def test_an_interrupted_refresh_leaves_the_waiting_threads_with_an_unknown_outco
     stop.set()
     for thread in threads:
         thread.join(5)
-    assert sorted(type(exc).__name__ for exc in caught) == ["KeyboardInterrupt", "RefreshOutcomeUnknownError"]
+    assert sorted(type(exc).__name__ for exc in caught) == ["KeyboardInterrupt", "OAuthError"]
     assert client._flights == {}
 
 

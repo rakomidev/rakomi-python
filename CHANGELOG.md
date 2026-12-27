@@ -10,7 +10,10 @@ one version.
   a request that has begun to leave is answered in the background within its time limit, and its tokens are revoked.
   Before, the request was cut off, and the session it had started stayed open with nobody to use or end it.
 - Threads that wait for a refresh whose own thread is interrupted get the outcome of its request, or
-  `RefreshOutcomeUnknownError` when no usable answer comes; before, they could get that thread's own exception.
+  `RefreshOutcomeUnknownError` when no usable answer comes; before, they could get that thread's own exception. When
+  the request certainly never left, they get `oauth/network_error`: the refresh token is still good.
+- An interrupt that lands while a request is being started or ends can no longer leave a lock taken, after
+  which every later request of the process waited forever.
 - A forked process no longer waits forever for a refresh, a discovery or a request its parent had in progress. A refresh
   the parent has sent is `RefreshOutcomeUnknownError` there.
 

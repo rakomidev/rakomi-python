@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import collections
 import http.client
 import json
 import math
@@ -83,17 +84,38 @@ _MAX_DEPTH = 500
 _OUTSIDE_STRING = re.compile(r'["\[\]{}]')
 _INSIDE_STRING = re.compile(r'\\(?:u([0-9a-fA-F]{4})|.)|"', re.S)
 
+
+class _Slots:
+    """A bounded number of slots. The semaphores of :mod:`threading` are written in Python over a lock: an exception a
+    signal handler raises inside one can leave that lock taken, and every later request would wait for it forever. One
+    call into a deque cannot be interrupted halfway."""
+
+    def __init__(self, count: int) -> None:
+        self._free = collections.deque([None] * count, maxlen=count)
+
+    def acquire(self, blocking: bool = False) -> bool:
+        """Takes a slot. False when none is free; it never waits."""
+        try:
+            self._free.pop()
+        except IndexError:
+            return False
+        return True
+
+    def release(self) -> None:
+        self._free.append(None)
+
+
 _MAX_FETCH_THREADS = 64
 # Requests run in threads (see _within_deadline); a thread holds one slot until its request ends, also
 # when discovery stopped waiting for it, so requests a server keeps hanging cannot pile up threads and
 # sockets without bound.
-_fetch_slots = threading.BoundedSemaphore(_MAX_FETCH_THREADS)
+_fetch_slots = _Slots(_MAX_FETCH_THREADS)
 
 
 def _new_fetch_slots() -> None:
     """A forked process has none of the threads that hold the slots of its parent."""
     global _fetch_slots
-    _fetch_slots = threading.BoundedSemaphore(_MAX_FETCH_THREADS)
+    _fetch_slots = _Slots(_MAX_FETCH_THREADS)
 
 
 if hasattr(os, "register_at_fork"):

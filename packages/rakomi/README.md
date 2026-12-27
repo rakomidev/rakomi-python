@@ -118,14 +118,18 @@ request was cut off stay valid until they expire. In a forked process, a refresh
 `RefreshOutcomeUnknownError`.
 
 Prefer a signal handler that sets a flag, which your code checks between calls, over one that raises. Python can raise
-the exception between any two steps of a call, and two cases remain that the client does not cover:
+the exception between any two steps of a call, and the client does not cover every such moment:
 
 - The tokens of an interrupted call are, rarely, not revoked: they stay valid until they expire.
 - An exception at one exact moment of `refresh_token` can leave a lock of the client taken. Every later
   `refresh_token` of that client then waits without a limit; a new `Client` is not affected.
+- The call can end with another exception than the handler's, for example a `RuntimeError` of Python's own locks. Treat
+  it like an interrupted call.
 
-Where a handler you do not control raises, make the call in another thread and wait for its result: Python runs signal
-handlers in the main thread only, so the call itself is never interrupted.
+Where a handler you do not control raises, make the call in another thread: Python runs signal handlers in the main
+thread only, so the call itself is never interrupted. Let that thread store the new tokens itself, before it returns:
+an exception raised in the thread that waits for the result drops the result, new refresh token included. After such an
+exception never present the old refresh token again; read what the other thread stored.
 
 Cancelling an asyncio task that awaits `asyncio.to_thread(client.refresh_token, …)` does not interrupt the thread: the
 call goes on and its result is dropped, new refresh token included. Await it through `asyncio.shield` and store the

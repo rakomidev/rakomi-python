@@ -689,7 +689,7 @@ def test_messages_escape_control_format_and_separator_characters(char: str, esca
 def test_request_threads_are_bounded_and_held_until_their_request_ends(monkeypatch: pytest.MonkeyPatch) -> None:
     import threading
 
-    monkeypatch.setattr(discovery_module, "_fetch_slots", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(discovery_module, "_fetch_slots", discovery_module._Slots(1))
     release = threading.Event()
     ended = threading.Event()
 
@@ -729,12 +729,11 @@ def test_too_many_running_requests_stop_discovery_instead_of_falling_through(mon
         def __init__(self) -> None:
             self.free = True
 
-        def acquire(self, blocking: bool = True) -> bool:
-            assert not blocking
+        def take(self, owner: object) -> bool:
             free, self.free = self.free, False
             return free
 
-        def release(self) -> None:
+        def give_back(self, owner: object) -> None:
             pass  # the slot stays taken, as if another request were still running
 
     monkeypatch.setattr(discovery_module, "_fetch_slots", OneSlot())
@@ -906,7 +905,7 @@ def test_a_string_of_almost_1_mib_is_scanned_in_constant_memory(unit: str) -> No
 def test_a_thread_that_cannot_start_releases_its_slot_and_stops_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     import threading
 
-    slots = threading.BoundedSemaphore(2)
+    slots = discovery_module._Slots(2)
     monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
 
     def cannot_start(self: threading.Thread) -> None:
@@ -917,7 +916,7 @@ def test_a_thread_that_cannot_start_releases_its_slot_and_stops_discovery(monkey
     with pytest.raises(DiscoveryError, match="could not start"):
         discover(ISSUER, opener=opener)
     assert requested(opener) == []
-    assert slots._value == 2  # type: ignore[attr-defined]
+    assert not slots._owners
 
 
 def test_a_start_interrupted_after_the_thread_began_releases_its_slot_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -925,7 +924,7 @@ def test_a_start_interrupted_after_the_thread_began_releases_its_slot_once(monke
 
     from rakomi.discovery import _Connections, _within_deadline
 
-    slots = threading.BoundedSemaphore(2)
+    slots = discovery_module._Slots(2)
     monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
     real_start = threading.Thread.start
     started: list[threading.Thread] = []
@@ -940,10 +939,9 @@ def test_a_start_interrupted_after_the_thread_began_releases_its_slot_once(monke
         _within_deadline(lambda: None, _Connections(), discovery_module._monotonic() + 5.0, 5.0)
     started[0].join(5)
     assert not started[0].is_alive()
-    # A second release would have raised ValueError on the bounded semaphore or left it above its bound.
-    assert slots._value == 2  # type: ignore[attr-defined]
-    assert slots.acquire(blocking=False) and slots.acquire(blocking=False)
-    assert not slots.acquire(blocking=False)
+    assert not slots._owners
+    assert slots.take("a") and slots.take("b")
+    assert not slots.take("c")
 
 
 def test_object_nested_exactly_500_deep_is_read() -> None:
@@ -984,9 +982,7 @@ def test_brackets_after_an_escaped_quote_in_an_unclosed_string_are_not_counted()
 
 
 def test_the_slot_is_released_when_the_opener_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    import threading
-
-    slots = threading.BoundedSemaphore(1)
+    slots = discovery_module._Slots(1)
     monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
     routes = good_routes()
     routes[AS_URL] = urllib.error.URLError("down")
@@ -995,7 +991,7 @@ def test_the_slot_is_released_when_the_opener_raises(monkeypatch: pytest.MonkeyP
     with pytest.raises(DiscoveryError, match="RuntimeError"):
         discover(ISSUER, opener=opener)
     assert requested(opener) == [AS_URL, OIDC_URL]
-    assert slots._value == 1  # type: ignore[attr-defined]
+    assert not slots._owners
 
 
 SECRET_URL_TEXT = "https://user:secret@issuer.example/.well-known/x"
@@ -1167,7 +1163,7 @@ def test_an_interrupt_before_the_thread_is_started_releases_its_slot(monkeypatch
 
     from rakomi.discovery import _Connections, _within_deadline
 
-    slots = threading.BoundedSemaphore(2)
+    slots = discovery_module._Slots(2)
     monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
 
     def interrupted(*args: Any, **kwargs: Any) -> None:
@@ -1177,7 +1173,7 @@ def test_an_interrupt_before_the_thread_is_started_releases_its_slot(monkeypatch
     monkeypatch.setattr(threading, "Thread", interrupted)
     with pytest.raises(KeyboardInterrupt):
         _within_deadline(lambda: None, _Connections(), discovery_module._monotonic() + 5.0, 5.0)
-    assert slots._value == 2  # type: ignore[attr-defined]
+    assert not slots._owners
 
 
 def test_an_interrupt_of_start_before_the_thread_runs_releases_its_slot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1185,7 +1181,7 @@ def test_an_interrupt_of_start_before_the_thread_runs_releases_its_slot(monkeypa
 
     from rakomi.discovery import _Connections, _within_deadline
 
-    slots = threading.BoundedSemaphore(2)
+    slots = discovery_module._Slots(2)
     monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
 
     def interrupted(self: threading.Thread) -> None:
@@ -1194,7 +1190,7 @@ def test_an_interrupt_of_start_before_the_thread_runs_releases_its_slot(monkeypa
     monkeypatch.setattr(threading.Thread, "start", interrupted)
     with pytest.raises(KeyboardInterrupt):
         _within_deadline(lambda: None, _Connections(), discovery_module._monotonic() + 5.0, 5.0)
-    assert slots._value == 2  # type: ignore[attr-defined]
+    assert not slots._owners
 
 
 def test_an_interrupt_of_start_while_the_request_runs_keeps_the_slot_until_it_ends(
@@ -1204,7 +1200,7 @@ def test_an_interrupt_of_start_while_the_request_runs_keeps_the_slot_until_it_en
 
     from rakomi.discovery import _Connections, _within_deadline
 
-    slots = threading.BoundedSemaphore(2)
+    slots = discovery_module._Slots(2)
     monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
     entered = threading.Event()
     finish = threading.Event()
@@ -1233,12 +1229,12 @@ def test_an_interrupt_of_start_while_the_request_runs_keeps_the_slot_until_it_en
         _within_deadline(request, Recorded(), discovery_module._monotonic() + 5.0, 5.0)
     # The request still runs: its slot stays taken and its connections are shut down.
     assert started[0].is_alive()
-    assert slots._value == 1  # type: ignore[attr-defined]
+    assert len(slots._owners) == 1
     assert Recorded.aborted == 1
     finish.set()
     started[0].join(5)
     assert not started[0].is_alive()
-    assert slots._value == 2  # type: ignore[attr-defined]
+    assert not slots._owners
 
 
 DOCUMENT_MARKER = "doc-text-7f3a"
@@ -1278,11 +1274,9 @@ def test_a_document_url_the_url_parser_refuses_leaves_no_parser_exception_in_the
 
 
 def test_an_interrupt_while_the_slot_owner_is_made_takes_no_slot(monkeypatch: pytest.MonkeyPatch) -> None:
-    import threading
-
     from rakomi.discovery import _Connections, _within_deadline
 
-    slots = threading.BoundedSemaphore(2)
+    slots = discovery_module._Slots(2)
     monkeypatch.setattr(discovery_module, "_fetch_slots", slots)
 
     def interrupted() -> None:
@@ -1293,7 +1287,7 @@ def test_an_interrupt_while_the_slot_owner_is_made_takes_no_slot(monkeypatch: py
     monkeypatch.setattr(discovery_module, "_Slot", interrupted)
     with pytest.raises(KeyboardInterrupt):
         _within_deadline(lambda: None, _Connections(), discovery_module._monotonic() + 5.0, 5.0)
-    assert slots._value == 2  # type: ignore[attr-defined]
+    assert not slots._owners
 
 
 @pytest.mark.parametrize("code", [99, 1000, 10**5000], ids=["99", "1000", "5001-digits"])

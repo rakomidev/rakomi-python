@@ -83,17 +83,40 @@ _MAX_DEPTH = 500
 _OUTSIDE_STRING = re.compile(r'["\[\]{}]')
 _INSIDE_STRING = re.compile(r'\\(?:u([0-9a-fA-F]{4})|.)|"', re.S)
 
+
+class _Slots:
+    """A bounded number of slots, each taken by an owner. The semaphores of :mod:`threading` are written in Python over a
+    lock: an exception a signal handler raises inside one can leave that lock taken, and every later request would wait
+    for it forever. One call into a set cannot be interrupted halfway, and an owner that does not know whether it got its
+    slot can give it back either way."""
+
+    def __init__(self, count: int) -> None:
+        self._count = count
+        self._owners: set[object] = set()
+
+    def take(self, owner: object) -> bool:
+        """False when none is free; it never waits. Two threads that ask for the last one can both be refused."""
+        self._owners.add(owner)
+        if len(self._owners) <= self._count:
+            return True
+        self._owners.discard(owner)
+        return False
+
+    def give_back(self, owner: object) -> None:
+        self._owners.discard(owner)
+
+
 _MAX_FETCH_THREADS = 64
 # Requests run in threads (see _within_deadline); a thread holds one slot until its request ends, also
 # when discovery stopped waiting for it, so requests a server keeps hanging cannot pile up threads and
 # sockets without bound.
-_fetch_slots = threading.BoundedSemaphore(_MAX_FETCH_THREADS)
+_fetch_slots = _Slots(_MAX_FETCH_THREADS)
 
 
 def _new_fetch_slots() -> None:
     """A forked process has none of the threads that hold the slots of its parent."""
     global _fetch_slots
-    _fetch_slots = threading.BoundedSemaphore(_MAX_FETCH_THREADS)
+    _fetch_slots = _Slots(_MAX_FETCH_THREADS)
 
 
 if hasattr(os, "register_at_fork"):
@@ -444,7 +467,7 @@ class _Slot:
             if self._begun:
                 return False
             self._cancelled = True
-        _fetch_slots.release()
+        _fetch_slots.give_back(self)
         return True
 
 
@@ -489,15 +512,13 @@ def _within_deadline(
 
     An interrupt of the waiting thread cuts the request short, unless ``request`` is given (see there).
     """
-    # The slot's owner exists before the slot is taken, so no interrupt (KeyboardInterrupt, a signal handler
-    # raising) can land between taking the slot and having something that gives it back.
+    # The slot's owner exists before the slot is taken, and it is taken inside the try, so no interrupt
+    # (KeyboardInterrupt, a signal handler raising) up to a running worker can leave the slot taken.
     slot = _Slot()
-    if not _fetch_slots.acquire(blocking=False):
-        raise _Overloaded(f"more than {_MAX_FETCH_THREADS} discovery requests are still running")
-    # The try starts right after the acquire, so an interrupt anywhere from here to a running worker cannot
-    # leave the slot taken.
     could_not_start = False
     try:
+        if not _fetch_slots.take(slot):
+            raise _Overloaded(f"more than {_MAX_FETCH_THREADS} discovery requests are still running")
         outcome: dict[str, Any] = {} if request is None else request.outcome
 
         def run() -> None:
@@ -508,7 +529,7 @@ def _within_deadline(
             except BaseException as exc:  # handed over to the waiting thread
                 outcome["error"] = exc
             finally:
-                _fetch_slots.release()
+                _fetch_slots.give_back(slot)
                 if request is not None:
                     request.ended.set()
 

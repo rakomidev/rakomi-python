@@ -19,7 +19,8 @@ from typing import Any, Callable, Iterator
 import pytest
 
 import rakomi.client as client_module
-from rakomi import RefreshOutcomeUnknownError, RequestNotSent, Response
+import rakomi.discovery as discovery
+from rakomi import OAuthError, RefreshOutcomeUnknownError, RequestNotSent, Response
 from test_client import REVOKE_URL, TOKEN_URL, Server, make, tokens
 
 pytestmark = pytest.mark.skipif(not hasattr(signal, "SIGALRM"), reason="no SIGALRM on this platform")
@@ -165,9 +166,13 @@ def test_a_waiting_thread_gets_an_unknown_outcome_when_no_usable_answer_comes(
     assert client._flights == {}
 
 
-def test_an_interrupt_of_the_retry_never_reaches_the_waiting_threads(interrupt: type[BaseException]) -> None:
-    # The first answer was lost, so the server may have used the refresh token up, though the retry never left.
-    server = Late(Response(500), RequestNotSent())
+@pytest.mark.parametrize("retry", [RequestNotSent(), Response(503)], ids=["not sent", "503"])
+def test_an_interrupt_of_the_retry_never_reaches_the_waiting_threads(
+    interrupt: type[BaseException], retry: Any
+) -> None:
+    # The first answer was lost, so the server may have used the refresh token up, though the retry never left or was
+    # turned away.
+    server = Late(Response(500), retry)
     client = make(server)
     outcome = waiting_refresh(client, server)
     with pytest.raises(interrupt):
@@ -175,6 +180,255 @@ def test_an_interrupt_of_the_retry_never_reaches_the_waiting_threads(interrupt: 
     server.release.set()
     until(lambda: outcome)
     assert type(outcome[0]) is RefreshOutcomeUnknownError
+
+
+def in_thread(call: Callable[[], Any]) -> tuple[threading.Thread, list[Any]]:
+    outcome: list[Any] = []
+
+    def run() -> None:
+        try:
+            outcome.append(call())
+        except BaseException as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, outcome
+
+
+def waiting_for(client: Any) -> int:
+    """How many calls want the outcome of the refresh in flight, the one that sent it included."""
+    return sum(flight.wanted for flight in client._flights.values())
+
+
+def test_the_tokens_are_revoked_when_the_waiting_thread_is_interrupted_too(interrupt: type[BaseException]) -> None:
+    server = Late()
+    client = make(server)
+    real, struck = client._token_answer, []
+
+    def interrupted_once(*args: Any, **options: Any) -> Any:
+        if not struck:
+            struck.append(True)
+            raise interrupt
+        return real(*args, **options)
+
+    client._token_answer = interrupted_once
+    server.when_sent = lambda: until(lambda: waiting_for(client) == 2)
+    leader, outcome = in_thread(lambda: client.refresh_token("rt-1"))
+    until(lambda: waiting_for(client) == 1)
+    with pytest.raises(interrupt):
+        client.refresh_token("rt-1")  # waits for the leader's request
+    server.release.set()
+    leader.join(20)
+    assert type(outcome[0]) is interrupt
+    until(lambda: server.revoked() == ["rt-late"])
+    assert server.count(TOKEN_URL) == 1
+
+
+def test_the_last_waiting_thread_interrupted_after_the_outcome_revokes_its_tokens(
+    interrupt: type[BaseException],
+) -> None:
+    server = Late()
+    client = make(server)
+    real = client._wait_for
+
+    def interrupted_at_the_end(*args: Any) -> Any:
+        real(*args)
+        raise interrupt
+
+    client._wait_for = interrupted_at_the_end
+    outcome = waiting_refresh(client, server)
+    with pytest.raises(interrupt):
+        client.refresh_token("rt-1")
+    server.release.set()
+    until(lambda: outcome)
+    assert type(outcome[0]) is interrupt
+    until(lambda: server.revoked() == ["rt-late"])
+
+
+def test_a_waiting_thread_interrupted_after_the_outcome_leaves_the_tokens_to_the_others() -> None:
+    held = threading.Event()
+
+    def answer(form: dict[str, str]) -> Response:
+        held.wait(20)
+        return tokens("rt-late")
+
+    server = Server(token=answer)
+    client = make(server)
+    real = client._wait_for
+
+    def interrupted_at_the_end(*args: Any) -> Any:
+        real(*args)
+        raise Stop
+
+    client._wait_for = interrupted_at_the_end
+    leader, first = in_thread(lambda: client.refresh_token("rt-1"))
+    until(lambda: waiting_for(client) == 1)
+    waiting, second = in_thread(lambda: client.refresh_token("rt-1"))
+    until(lambda: waiting_for(client) == 2)
+    held.set()
+    leader.join(20)
+    waiting.join(20)
+    assert first[0].refresh_token == "rt-late"
+    assert type(second[0]) is Stop
+    until(lambda: not background())
+    assert server.forms(REVOKE_URL) == []
+
+
+def test_an_interrupt_before_the_request_leaves_tells_the_waiting_threads_that_nothing_was_sent(
+    interrupt: type[BaseException],
+) -> None:
+    client = make(Server())
+    held = threading.Event()
+
+    def interrupted_discovery() -> Any:
+        held.wait(20)
+        raise interrupt
+
+    client._discover = interrupted_discovery
+    leader, first = in_thread(lambda: client.refresh_token("rt-1"))
+    until(lambda: waiting_for(client) == 1)
+    waiting, second = in_thread(lambda: client.refresh_token("rt-1"))
+    until(lambda: waiting_for(client) == 2)
+    held.set()
+    leader.join(20)
+    waiting.join(20)
+    assert type(first[0]) is interrupt
+    assert type(second[0]) is OAuthError and second[0].code == "oauth/network_error"
+
+
+def test_an_interrupt_before_the_retry_leaves_is_an_unknown_outcome_for_the_waiting_threads(
+    interrupt: type[BaseException],
+) -> None:
+    # The first request left and its answer was lost: that the retry never left proves nothing.
+    client = make(Server(token=lambda form: Response(500)))
+    real, held, posts = client._post_form, threading.Event(), []
+
+    def post(url: str, form: Any, timeout: float, call: Any = None) -> Any:
+        posts.append(url)
+        if len(posts) == 1:
+            return real(url, form, timeout, call)
+        call.request = None
+        held.wait(20)
+        raise interrupt
+
+    client._post_form = post
+    leader, first = in_thread(lambda: client.refresh_token("rt-1"))
+    until(lambda: len(posts) == 2)
+    waiting, second = in_thread(lambda: client.refresh_token("rt-1"))
+    until(lambda: waiting_for(client) == 2)
+    held.set()
+    leader.join(20)
+    waiting.join(20)
+    assert type(first[0]) is interrupt
+    assert type(second[0]) is RefreshOutcomeUnknownError
+
+
+def interrupted_at(
+    step: int, function: Any, call: Callable[[], object], spared: Callable[[], bool] = lambda: False
+) -> bool:
+    """Runs ``call`` and raises at the step-th trace event inside ``function``, its return included, not counting those
+    while ``spared``. True when it did."""
+    seen = 0
+
+    def trace(frame: Any, event: str, _: Any) -> Any:
+        nonlocal seen
+        if frame.f_code is not function.__code__:
+            return None
+        if spared():
+            return trace
+        seen += 1
+        if seen == step:
+            raise Stop
+        return trace
+
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        call()
+    except Stop:
+        pass
+    finally:
+        sys.settrace(before)
+    return seen >= step
+
+
+def test_an_interrupt_while_a_request_slot_is_taken_loses_no_slot() -> None:
+    step, interrupted = 0, True
+    while interrupted:
+        step += 1
+        slots, owner = discovery._Slots(1), object()
+        interrupted = interrupted_at(step, discovery._Slots.take, lambda: slots.take(owner))
+        slots.give_back(owner)
+        assert slots.take(object()), f"no slot after an interrupt at step {step}"
+        assert not slots.take(object())
+    assert step > 2
+
+
+def test_an_interrupt_before_the_request_starts_leaves_no_slot_taken() -> None:
+    step, interrupted = 0, True
+    while interrupted:
+        step += 1
+        connections = discovery._Connections(connect_timeout=1)
+        interrupted = interrupted_at(
+            step,
+            discovery._within_deadline,
+            lambda: discovery._within_deadline(lambda: None, connections, time.monotonic() + 20, 20),
+        )
+        until(lambda: not discovery._fetch_slots._owners)
+    assert step > 5
+
+
+def test_an_interrupt_of_a_refresh_leaves_no_entry_behind() -> None:
+    step, interrupted = 0, True
+    while interrupted:
+        step += 1
+        client = make(Server())
+        # Not while the lock is held: Python itself can leave a `with` without the release when the exception lands
+        # between its last statement and its end.
+        interrupted = interrupted_at(
+            step,
+            client_module.Client.refresh_token,
+            lambda: client.refresh_token("rt-1"),
+            client._flights_lock.locked,
+        )
+        assert client._flights == {}, f"an entry is left after an interrupt at step {step}"
+    assert step > 5
+
+
+def test_a_refresh_nobody_ends_does_not_hold_the_next_call_forever() -> None:
+    server = Server()
+    client = make(server, timeout=0.1)
+    client.discover()
+    client._flights["rt-1"] = client_module._Flight()  # its thread is gone
+    waiting, outcome = in_thread(lambda: client.refresh_token("rt-1"))
+    waiting.join(10)
+    assert type(outcome[0]) is RefreshOutcomeUnknownError
+    assert client._flights == {}
+    assert server.count(TOKEN_URL) == 0
+
+
+def test_the_wait_for_a_refresh_is_longer_than_the_refresh() -> None:
+    # The discovery waited for and its own, the key set waited for and its own read, the request and its retry.
+    assert make(Server(), timeout=60)._refresh_limit() == 4 * 60 + 2 * 6
+    assert make(Server(), timeout=2)._refresh_limit() == 6 * 2
+
+
+def test_tokens_that_an_unexpected_error_drops_in_the_background_are_revoked(interrupt: type[BaseException]) -> None:
+    server = Late()
+    client = make(server)
+    outcome = waiting_refresh(client, server)
+
+    def broken(*args: Any, **options: Any) -> Any:
+        raise ArithmeticError("the app's clock")
+
+    client._token_answer = broken
+    with pytest.raises(interrupt):
+        client.refresh_token("rt-1")
+    server.release.set()
+    until(lambda: outcome)
+    assert type(outcome[0]) is RefreshOutcomeUnknownError
+    until(lambda: server.revoked() == ["rt-late"])
 
 
 def test_a_failed_revocation_is_tried_once_more_and_logged_without_the_token(
@@ -195,7 +449,8 @@ def test_a_request_nobody_waits_for_ends_at_its_own_time_limit(interrupt: type[B
     server = Late()
     client = make(server)
     client.discover()
-    client._timeout = 2
+    # Long enough for a busy machine to get from the send to the assertion below.
+    client._timeout = 6
     with pytest.raises(interrupt):
         client.refresh_token("rt-1")
     assert len(background()) == 1
@@ -277,7 +532,7 @@ def test_a_forked_process_never_waits_for_a_refresh_of_its_parent() -> None:
         except Stop: pass
         # Other threads of the parent are inside each lock, and hold every request slot, when it forks.
         for lock in (client._discovery_lock, client._keys_lock, client._flights_lock): lock.acquire()
-        while discovery._fetch_slots.acquire(blocking=False): pass
+        while discovery._fetch_slots.take(object()): pass
         pid = os.fork()
         if pid == 0:
             signal.alarm(10)

@@ -251,7 +251,7 @@ def test_a_refresh_never_takes_longer_than_the_rotation_window_allows(monkeypatc
     client = make(Server(), timeout=60)
     limits: list[float] = []
 
-    def post(url: str, form: Mapping[str, str], timeout: float) -> Response:
+    def post(url: str, form: Mapping[str, str], timeout: float, *_: Any) -> Response:
         limits.append(timeout)
         return tokens()
 

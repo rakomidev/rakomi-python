@@ -6,6 +6,7 @@ from __future__ import annotations
 import http.client
 import json
 import math
+import os
 import re
 import socket
 import threading
@@ -87,6 +88,17 @@ _MAX_FETCH_THREADS = 64
 # when discovery stopped waiting for it, so requests a server keeps hanging cannot pile up threads and
 # sockets without bound.
 _fetch_slots = threading.BoundedSemaphore(_MAX_FETCH_THREADS)
+
+
+def _new_fetch_slots() -> None:
+    """A forked process has none of the threads that hold the slots of its parent."""
+    global _fetch_slots
+    _fetch_slots = threading.BoundedSemaphore(_MAX_FETCH_THREADS)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_new_fetch_slots)
+
 _READ_CHUNK = 64 * 1024
 _DIGITS = frozenset("0123456789")
 
@@ -357,6 +369,16 @@ class _Connections:
             connection.close()
             raise OSError("discovery deadline passed")
 
+    def give_up(self) -> bool:
+        """True when no request has begun to leave; from then on none does."""
+        with self._lock:
+            if not self.started:
+                self._aborted = True
+        if self.started:
+            return False
+        self.abort()
+        return True
+
     def abort(self) -> None:
         with self._lock:
             self._aborted = True
@@ -426,7 +448,37 @@ class _Slot:
         return True
 
 
-def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline: float, timeout: float) -> _T:
+class _Request:
+    """One request that may outlive an interrupt of the thread that waits for it: passed to :func:`_within_deadline`,
+    which then leaves the request running when it is interrupted. The caller must :meth:`take` it and read its
+    :meth:`result`, or abort its connections."""
+
+    def __init__(self, connections: _Connections, deadline: float, custom: bool) -> None:
+        self.connections = connections
+        self.outcome: dict[str, Any] = {}
+        self.running = False
+        self.ended = threading.Event()
+        self._deadline = deadline
+        self._custom = custom  # a transport of the caller's does not say whether the request has left
+
+    def take(self) -> bool:
+        """True when the request may have left. Otherwise it never does."""
+        return self.running and (self._custom or not self.connections.give_up())
+
+    def result(self) -> Any:
+        """Waits for the answer within the time limit of the request. ``None`` when none arrived."""
+        if not self.ended.wait(max(0.0, self._deadline - _monotonic())):
+            self.connections.abort()
+        return self.outcome.get("value")
+
+
+def _within_deadline(
+    work: Callable[[], _T],
+    connections: _Connections,
+    deadline: float,
+    timeout: float,
+    request: Optional[_Request] = None,
+) -> _T:
     """Runs ``work`` (one whole request: name resolution, connect, TLS, headers and body) and gives up when
     the deadline passes, whichever step it is in.
 
@@ -434,6 +486,8 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
     daemon thread that is waited for at most the time left; on expiry its connections are shut down.
     At most ``_MAX_FETCH_THREADS`` such threads run at once, those discovery gave up on included; over
     that, discovery stops with :class:`DiscoveryError` and no request is made.
+
+    An interrupt of the waiting thread cuts the request short, unless ``request`` is given (see there).
     """
     # The slot's owner exists before the slot is taken, so no interrupt (KeyboardInterrupt, a signal handler
     # raising) can land between taking the slot and having something that gives it back.
@@ -444,7 +498,7 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
     # leave the slot taken.
     could_not_start = False
     try:
-        outcome: dict[str, Any] = {}
+        outcome: dict[str, Any] = {} if request is None else request.outcome
 
         def run() -> None:
             if not slot.begin():
@@ -455,11 +509,17 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
                 outcome["error"] = exc
             finally:
                 _fetch_slots.release()
+                if request is not None:
+                    request.ended.set()
 
+        if request is not None:
+            request.running = True
         worker = threading.Thread(target=run, name="rakomi-discovery-fetch", daemon=True)
         worker.start()
     except BaseException as exc:
         if slot.cancel():
+            if request is not None:
+                request.running = False
             # No worker runs: the slot was given back. A RuntimeError means no thread could be started:
             # discovery stops, as when too many requests are running.
             if not isinstance(exc, RuntimeError):
@@ -468,17 +528,20 @@ def _within_deadline(work: Callable[[], _T], connections: _Connections, deadline
         else:
             # start() was interrupted after the worker began its request: the worker keeps the slot until
             # the request ends, and the request is cut short.
-            connections.abort()
+            if request is None:
+                connections.abort()
             raise
     if could_not_start:
         raise _Overloaded("could not start a discovery request thread")
     try:
         worker.join(_time_left(deadline, timeout))
-    finally:
-        # Also when the deadline passed between start() and join(), or the wait was interrupted.
-        if worker.is_alive():
+    except BaseException as exc:
+        # The deadline passed between start() and join(), or the wait was interrupted.
+        if worker.is_alive() and (request is None or isinstance(exc, _TimedOut)):
             connections.abort()
+        raise
     if worker.is_alive():
+        connections.abort()
         raise _TimedOut(f"discovery timed out after {timeout:g} s")
     if "error" in outcome:
         raise outcome["error"]

@@ -3,6 +3,17 @@
 Every distribution of this repository (`rakomi`, `rakomi-sdk`, `rakomi-cli`, `rakomi-mcp`) shares
 one version.
 
+## Unreleased
+
+- An interrupt of the calling thread (a signal handler that raises, for example the time limit of a task queue) during
+  `exchange_code` or `refresh_token` no longer loses the tokens the server issues. The caller is still released at once;
+  a request that has begun to leave is answered in the background within its time limit, and its tokens are revoked.
+  Before, the request was cut off, and the session it had started stayed open with nobody to use or end it.
+- Threads that wait for a refresh whose own thread is interrupted get the outcome of its request, or
+  `RefreshOutcomeUnknownError` when no usable answer comes; before, they could get that thread's own exception.
+- A forked process no longer waits forever for a refresh, a discovery or a request its parent had in progress. A refresh
+  the parent has sent is `RefreshOutcomeUnknownError` there.
+
 ## 0.3.0
 
 The full sign-in flow: `rakomi.Client`, also exported by `rakomi_sdk`.

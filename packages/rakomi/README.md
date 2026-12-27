@@ -104,6 +104,23 @@ token**; the old one is spent. An answer without a new refresh token is an error
   the new one was given up. Sign the user in again.
 - `oauth/invalid_grant` means the refresh token is no longer valid: sign the user in again.
 
+### Interrupted calls
+
+An exception raised into the calling thread (a signal handler, for example the soft time limit of a task queue) ends
+`exchange_code` or `refresh_token` at once, and nothing is retried. A request that has begun to leave is answered in the
+background, within the same time limit, and the tokens it brings are revoked. When another thread waits for the same
+refresh, that thread gets them instead.
+
+After an interrupted `refresh_token` the outcome is unknown, because the server may have used the refresh token up: never
+present it again; the user may have to sign in again. At most 10 such requests run at a time in a process; one more is
+stopped. A process that ends does not wait for them, and a process forked meanwhile starts without them; tokens whose
+request was cut off stay valid until they expire. In a forked process, a refresh its parent has sent raises
+`RefreshOutcomeUnknownError`.
+
+Cancelling an asyncio task that awaits `asyncio.to_thread(client.refresh_token, …)` does not interrupt the thread: the
+call goes on and its result is dropped, new refresh token included. Await it through `asyncio.shield` and store the
+result when it arrives.
+
 ## Revoke and sign out
 
 ```python

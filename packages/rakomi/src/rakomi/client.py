@@ -12,11 +12,13 @@ import io
 import json
 import logging
 import math
+import os
 import secrets
 import threading
 import time
 import urllib.parse
 import urllib.request
+import weakref
 from dataclasses import dataclass
 from datetime import timezone
 from typing import Any, Callable, Generic, Iterable, Mapping, Optional, TypeVar, Union
@@ -54,6 +56,9 @@ _CONNECT_TIMEOUT = 5.0
 _REFRESH_TIMEOUT = 6.0
 _RETRY_DEADLINE = 8
 _MAX_RETRY_AFTER = 120
+# Requests of interrupted threads that may be answered in the background at the same time, in the whole process. One
+# more is stopped, and tokens it was issued stay valid until they expire.
+_MAX_ABANDONED_REQUESTS = 10
 
 _AUTH_METHODS = ("client_secret_basic", "client_secret_post")
 _EXTRA_PARAMETERS = frozenset({"prompt", "login_hint", "resource", "ui_locales", "max_age", "acr_values"})
@@ -146,12 +151,23 @@ class VerifiedAccessToken:
 
 
 class _Flight:
-    """One refresh in progress, shared by the threads that ask to refresh the same token at the same time."""
+    """One refresh in progress, shared by the threads that ask to refresh the same token at the same time.
+
+    ``waiting`` counts those that wait for it besides the one that sent it."""
 
     def __init__(self) -> None:
         self.done = threading.Event()
         self.value: Optional[TokenSet] = None
-        self.error: Optional[Exception] = None
+        self.error: Optional[RakomiError] = None
+        self.waiting = 0
+
+
+class _TokenCall:
+    """The token request a call has out, so that an interrupt of the calling thread does not lose its tokens."""
+
+    def __init__(self) -> None:
+        self.request: Optional[_discovery._Request] = None
+        self.retried = False
 
 
 @dataclass
@@ -198,6 +214,12 @@ class Client:
     - ``client_secret``: for a confidential client; without one the client is public.
     - ``client_auth_method``: ``"client_secret_basic"`` (default with a secret) or ``"client_secret_post"``.
     - ``http``: a transport of your own, see :class:`rakomi.Transport`.
+    An interrupt of the calling thread (a signal handler that raises, for example the time limit of a task queue)
+    releases :meth:`exchange_code` and :meth:`refresh_token` at once, and nothing is retried. A request that has begun
+    to leave is answered in the background, within its time limit, and the tokens it brings are revoked, unless another
+    thread waits for the same refresh. After an interrupted refresh the outcome is unknown: do not present that refresh
+    token again; the user may have to sign in again. The process does not wait for such a request when it ends.
+
     - ``timeout``: seconds one request to the token or revocation endpoint, one discovery (the metadata and the key
       set together) or one later read of the key set may take in all. A refresh request takes at most 6 seconds
       whatever the value, so that its one retry still finds the rotation the server keeps for 10 seconds.
@@ -234,6 +256,18 @@ class Client:
         self._flights_lock = threading.Lock()
         # By the token alone: it is good for one request, whatever scope that request asks for.
         self._flights: dict[str, _Flight] = {}
+        _clients.add(self)
+
+    def _after_fork(self) -> None:
+        """In a forked process: the threads that held the locks, or a refresh in progress, exist in the parent only."""
+        self._discovery_lock = threading.Lock()
+        self._keys_lock = threading.Lock()
+        self._flights_lock = threading.Lock()
+        for flight in self._flights.values():
+            # The parent has sent the token: presented a second time it would end the session, so its outcome stays
+            # unknown here.
+            flight.done = threading.Event()
+            flight.done.set()
 
     def __repr__(self) -> str:
         return f"Client(issuer={self._issuer!r}, client_id={self._client_id!r}, auth={self._auth_method!r})"
@@ -308,15 +342,23 @@ class Client:
             raise ConfigurationError(
                 "exchange_code needs the nonce stored for this sign-in", code="config/missing_nonce"
             )
-        response = self._token_request({
+        form = {
             "grant_type": "authorization_code",
             "code": _text(code, "code"),
             "redirect_uri": _text(redirect_uri, "redirect_uri"),
             "code_verifier": _text(code_verifier, "code_verifier"),
-        }, self._timeout)
-        if response is None:
-            raise _network_error()
-        return self._token_answer(response, nonce=nonce, refresh=False)
+        }
+        call = _TokenCall()
+        try:
+            response = self._post_form(self._discover().token_endpoint, form, self._timeout, call)
+            if response is None:
+                raise _network_error()
+            return self._token_answer(response, nonce=nonce, refresh=False)
+        except RakomiError:
+            raise
+        except BaseException:  # interrupted
+            self._hand_over(call, lambda answer: self._end_tokens(answer(), refresh=False))
+            raise
 
     def refresh_token(self, refresh_token: str, *, scope: Optional[str] = None) -> TokenSet:
         """Refreshes tokens. Rakomi rotates the refresh token on every use: store the new refresh token BEFORE you
@@ -325,7 +367,8 @@ class Client:
         Concurrent calls of one client with the same token share one request, also when their scopes differ: the first
         one's scope is asked for. When the answer is lost (none arrived, or a 5xx other than 503 and 521 to 523) within
         8 seconds, the request is sent once more at once; when that does not settle it,
-        :class:`RefreshOutcomeUnknownError`: end the session and never present that refresh token again. A request that
+        :class:`RefreshOutcomeUnknownError`: end the session and never present that refresh token again. The same holds
+        when the calling thread is interrupted during the call. A request that
         was never sent (the issuer's name not found, no connection) is :class:`OAuthError` ``oauth/network_error``: the
         refresh token is still good, try again later. So it is after a :class:`DiscoveryError`: nothing was sent."""
         self._required_client_id()
@@ -337,23 +380,49 @@ class Client:
             leader = flight is None
             if flight is None:
                 flight = self._flights[refresh_token] = _Flight()
+            else:
+                flight.waiting += 1
         if not leader:
-            flight.done.wait()
-            if flight.error is not None:
-                raise copy.copy(flight.error)
-            if flight.value is None:  # the thread that sent the request was interrupted
-                raise _outcome_unknown()
-            return flight.value
+            return self._wait_for(flight)
+        call = _TokenCall()
+        handed_over = False
         try:
-            flight.value = self._refresh_once(refresh_token, scope)
+            flight.value = self._refresh_once(refresh_token, scope, call)
             return flight.value
-        except Exception as exc:
+        except RakomiError as exc:
             flight.error = exc
             raise
+        except BaseException:
+            # An interrupt says nothing about the refresh token: the threads that wait get the outcome of the request,
+            # or an unknown one.
+            handed_over = self._hand_over(
+                call, lambda answer: self._finish_refresh(refresh_token, flight, answer, call.retried)
+            )
+            raise
+        finally:
+            if not handed_over:
+                self._land(refresh_token, flight)
+
+    def _wait_for(self, flight: _Flight) -> TokenSet:
+        try:
+            flight.done.wait()
         finally:
             with self._flights_lock:
-                del self._flights[refresh_token]
+                if not flight.done.is_set():  # interrupted: it waits no longer
+                    flight.waiting -= 1
+        if flight.error is not None:
+            raise copy.copy(flight.error)
+        if flight.value is None:  # the thread that sent the request was interrupted
+            raise _outcome_unknown()
+        return flight.value
+
+    def _land(self, refresh_token: str, flight: _Flight) -> int:
+        """Ends a refresh. Returns how many threads get its outcome."""
+        with self._flights_lock:
             flight.done.set()
+            if self._flights.get(refresh_token) is flight:
+                del self._flights[refresh_token]
+            return flight.waiting
 
     def revoke_token(self, token: str, *, token_type_hint: Optional[str] = "refresh_token") -> None:
         """Revokes a token (RFC 7009). A 200 is success, for an unknown token too."""
@@ -651,11 +720,12 @@ class Client:
 
     # ── token and revocation endpoints ──────────────────────────────────────────────────────────────────────────
 
-    def _token_request(self, form: Mapping[str, str], timeout: float) -> Optional[Response]:
-        return self._post_form(self._discover().token_endpoint, form, timeout)
-
-    def _post_form(self, url: str, form: Mapping[str, str], timeout: float) -> Optional[Response]:
+    def _post_form(
+        self, url: str, form: Mapping[str, str], timeout: float, call: Optional[_TokenCall] = None
+    ) -> Optional[Response]:
         """POSTs a form with the client's authentication (RFC 6749, section 2.3). ``None``: no answer arrived.
+
+        With ``call``, an interrupt leaves the request running for :meth:`_hand_over`; without, it cuts it short.
 
         Raises ``oauth/network_error`` when the request was certainly not sent."""
         fields = dict(form)
@@ -685,10 +755,12 @@ class Client:
                 return None if custom is not None or connections.started else _NOT_SENT
 
         response: Any = None
+        deadline = _discovery._monotonic() + timeout
+        request = None
+        if call is not None:
+            request = call.request = _discovery._Request(connections, deadline, custom is not None)
         try:
-            response = _discovery._within_deadline(
-                send, connections, _discovery._monotonic() + timeout, timeout
-            )
+            response = _discovery._within_deadline(send, connections, deadline, timeout, request)
         except _discovery._Overloaded:  # too many requests are still running
             response = _NOT_SENT
         except _discovery._TimedOut:
@@ -697,21 +769,54 @@ class Client:
                 response = _NOT_SENT
         if response is _NOT_SENT:
             raise _network_error("the request was not sent to the authorization server")
-        return response if type(getattr(response, "status", None)) is int else None
+        return _answer_of(response)
 
-    def _refresh_once(self, refresh_token: str, scope: Optional[str]) -> TokenSet:
+    def _hand_over(self, call: _TokenCall, finish: Callable[[Callable[[], Optional[Response]]], None]) -> bool:
+        """Leaves the request of an interrupted call to the background, where ``finish`` gets a callable that waits for
+        its answer. False when it has not begun to leave, or cannot be finished: it is then stopped."""
+        request = call.request
+        if request is None or not request.take():
+            return False
+        if _finish_later(lambda: finish(lambda: _answer_of(request.result()))):
+            return True
+        request.connections.abort()
+        _warn(
+            "a token request of an interrupted thread was stopped; tokens it was issued stay valid until they expire"
+        )
+        return False
+
+    def _finish_refresh(
+        self, refresh_token: str, flight: _Flight, answer: Callable[[], Optional[Response]], retried: bool
+    ) -> None:
+        """Lands the refresh of an interrupted thread: the threads that wait get its outcome. When none does, its
+        tokens are revoked. It is never sent again."""
+        response = None
+        try:
+            response = answer()
+            if response is not None and (_is_settled(response) if retried else not _is_lost(response)):
+                flight.value = self._token_answer(response, nonce=None, refresh=True)
+        except RakomiError as exc:
+            flight.error = exc
+        finally:
+            waiting = self._land(refresh_token, flight)
+        if flight.value is not None and waiting == 0:
+            self._end_tokens(response, refresh=True)
+
+    def _refresh_once(self, refresh_token: str, scope: Optional[str], call: _TokenCall) -> TokenSet:
         form = {"grant_type": "refresh_token", "refresh_token": refresh_token}
         if scope is not None:
             form["scope"] = scope
         timeout = min(self._timeout, _REFRESH_TIMEOUT)
         endpoint = self._discover().token_endpoint
         started = (_discovery._monotonic(), self._clock())
-        response = self._post_form(endpoint, form, timeout)  # raises when it was not sent: the token is still good
+        # Raises when it was not sent: the token is still good.
+        response = self._post_form(endpoint, form, timeout, call)
         if _is_lost(response):
             if self._elapsed_since(started) > _RETRY_DEADLINE:
                 raise _outcome_unknown()
+            call.retried = True
             try:
-                response = self._post_form(endpoint, form, timeout)
+                response = self._post_form(endpoint, form, timeout, call)
             except OAuthError:  # not sent, but the first one may have rotated the token
                 response = None
             if response is None or not _is_settled(response):
@@ -736,13 +841,10 @@ class Client:
                 raise OAuthError(f"the token answer {reason}", code="oauth/invalid_token_response")
             if body.get("id_token") is not None:
                 claims = self._verify_new_id_token(body["id_token"], nonce)
-        except Exception:
-            # The session the dropped answer started must not outlive the error.
-            if successor is not None:
-                self._revoke_dropped(successor, "refresh_token")
-            access_token = _non_empty(body.get("access_token"))
-            if not refresh and access_token is not None:
-                self._revoke_dropped(access_token, "access_token")
+        except RakomiError:
+            # The session the dropped answer started must not outlive the error. After any other exception, an
+            # interrupt above all, _hand_over sees to it.
+            self._end_tokens(response, refresh=refresh, tries=1)
             raise
         return TokenSet(
             access_token=body["access_token"],
@@ -763,15 +865,28 @@ class Client:
             code = exc.code
         raise TokenError(f"the issuer's key set could not be read ({code})", code="jwks/fetch_failed")
 
-    def _revoke_dropped(self, token: str, token_type_hint: str) -> None:
-        """Revokes a token of a dropped answer. A failure is logged without the token (only the error code, or the
-        class of an unexpected error) and changes nothing."""
-        try:
-            self.revoke_token(token, token_type_hint=token_type_hint)
-        except Exception as exc:
-            reason = exc.code if isinstance(exc, RakomiError) else type(exc).__name__
-        else:
+    def _end_tokens(self, response: Optional[Response], *, refresh: bool, tries: int = 2) -> None:
+        """Revokes the tokens of an answer that end the session it started: the refresh token and, on a code exchange,
+        the access token."""
+        if response is None or not 200 <= response.status <= 299:
             return
+        body = _json_body(response)
+        for kind in ("refresh_token",) if refresh else ("refresh_token", "access_token"):
+            token = _non_empty(body.get(kind))
+            if token is not None:
+                self._revoke_dropped(token, kind, tries)
+
+    def _revoke_dropped(self, token: str, token_type_hint: str, tries: int) -> None:
+        """Revokes a token of a dropped answer, asking at most ``tries`` times. A failure is logged without the token
+        (only the error code, or the class of an unexpected error) and changes nothing."""
+        reason = ""
+        for _ in range(tries):
+            try:
+                self.revoke_token(token, token_type_hint=token_type_hint)
+            except Exception as exc:
+                reason = exc.code if isinstance(exc, RakomiError) else type(exc).__name__
+            else:
+                return
         _warn("the %s of a dropped token answer was not revoked (%s)", token_type_hint, reason)
 
     def _endpoint_error(self, response: Response, endpoint: str) -> OAuthError:
@@ -820,7 +935,54 @@ class _OpenedResponse(io.BytesIO):
         return self._url
 
 
+# ── requests of interrupted threads, and forked processes ───────────────────────────────────────────────────────────
+
+_clients: weakref.WeakSet[Client] = weakref.WeakSet()
+_abandoned: list[threading.Thread] = []
+_abandoned_lock = threading.Lock()
+
+
+def _finish_later(work: Callable[[], None]) -> bool:
+    """Runs ``work`` in a thread that does not keep the process from ending. False, and nothing run, when
+    ``_MAX_ABANDONED_REQUESTS`` run already or no thread can be started."""
+
+    def quietly() -> None:
+        try:
+            work()
+        except BaseException:  # a transport may raise anything, and nobody is left to tell
+            pass
+
+    with _abandoned_lock:
+        _abandoned[:] = [thread for thread in _abandoned if thread.is_alive()]
+        if len(_abandoned) >= _MAX_ABANDONED_REQUESTS:
+            return False
+        thread = threading.Thread(target=quietly, name="rakomi-abandoned", daemon=True)
+        _abandoned.append(thread)
+        try:
+            thread.start()
+        except RuntimeError:
+            return False
+    return True
+
+
+def _after_fork() -> None:
+    global _abandoned_lock
+    _abandoned_lock = threading.Lock()
+    _abandoned.clear()
+    for client in list(_clients):
+        client._after_fork()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
+
+
 # ── helpers ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+def _answer_of(value: Any) -> Optional[Response]:
+    """What a transport returned, when it is an answer."""
+    return value if type(getattr(value, "status", None)) is int else None
 
 
 def _warn(message: str, *details: object) -> None:
